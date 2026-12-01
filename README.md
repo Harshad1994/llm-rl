@@ -1,0 +1,404 @@
+# GRPO post-training of Nemotron 3.5 Lightning with NeMo-RL + NeMo Gym
+
+RL environment for **Nemotron 3.5 Lightning (30B-A3B, hybrid Mamba-Transformer MoE)** following the
+[Nemotron Lightning 3.5 RL recipe](https://github.com/NVIDIA-NeMo/Nemotron/blob/main/docs/nemotron/lightning35/rl.md):
+synchronous GRPO in **NeMo-RL** with verifiable rewards from **NeMo Gym** environments,
+Megatron training backend, colocated vLLM rollouts. It runs on the H200 nodes of this Slurm cluster through
+**enroot/squashfs + pyxis**, on one node now and on N nodes by changing `NNODES`. It is not tied to Lightning:
+any Hugging Face causal LM that NeMo-RL's Megatron backend supports runs the same way (see [Other models](#other-models)).
+
+It follows the conventions of the SFT project (`~/llm-modeling/sft-custom-llm`): one `env.sh` holding every path
+and knob, numbered scripts, `DATA_TAG` / `RUN_NAME` driving all derived paths, images as `.sqsh` on `/sadata`,
+nothing heavy on the login node.
+
+---
+
+## What you end up with
+
+| Step | Script | Where | Time | Output |
+|---|---|---|---|---|
+| 0. Images | `scripts/00_build_containers.sh` | compute node, CPU | ~30–40 min once | `nemo-rl_v0.8.0.sqsh`, `nemo-gym_v0.7.0.sqsh` |
+| 0b. Gym venvs | `scripts/00b_bake_gym_venvs.sh` | compute node, CPU | ~20–30 min once | `nemo-rl_v0.8.0-gymvenvs.sqsh` (what training runs in) |
+| 1. Model | `scripts/01_fetch_model.sh` | compute node | ~10 min | HF model, 62 GB |
+| 2. Data | `scripts/02_fetch_data.sh` | compute node | ~5 min | Lightning RLVR blend, placeholders restored (3.7 GB) |
+| 3. Subset | `scripts/03_prepare_data.sh` | compute node, CPU | ~15 s | `rl/data/<DATA_TAG>/{train,validation}.jsonl`, `manifest.json` |
+| 4. Train | `scripts/04_train.sh` | **login node** (submits) | — | GRPO run on 1..N nodes via `ray.sub` |
+| 5. Gym check | `scripts/05_gym_check.sh` | compute node, CPU | minutes | each environment's own tests, in the `nemo-gym` image |
+| 6. Export | `scripts/06_export_hf.sh` | compute node | minutes | RL checkpoint → HF model |
+
+Every heavy step refuses to run on the login node and prints the command that runs it on a compute node:
+
+```bash
+bash scripts/run_on_node.sh scripts/00_build_containers.sh          # attached (srun)
+BATCH=1 bash scripts/run_on_node.sh scripts/00_build_containers.sh  # detached (sbatch), log in rl/logs/slurm/
+GPUS=8 bash scripts/run_on_node.sh scripts/06_export_hf.sh
+```
+
+---
+
+## Quickstart
+
+```bash
+cd /userhome/home/hkunjir/llm-modeling/llm-rl
+
+# once (all done on this cluster already)
+BATCH=1 bash scripts/run_on_node.sh scripts/00_build_containers.sh
+BATCH=1 bash scripts/run_on_node.sh scripts/01_fetch_model.sh
+BATCH=1 bash scripts/run_on_node.sh scripts/02_fetch_data.sh
+bash scripts/run_on_node.sh scripts/00b_bake_gym_venvs.sh
+DATA_TAG=smoke bash scripts/run_on_node.sh scripts/03_prepare_data.sh
+DATA_TAG=small bash scripts/run_on_node.sh scripts/03_prepare_data.sh
+
+# smoke test: 3 GRPO steps, 5 environments, one node (from the login node; it submits)
+DATA_TAG=smoke CONFIG_FILE=configs/rl/lightning35_smoke.yaml bash scripts/04_train.sh
+bash scripts/watch.sh <jobid>
+
+# first real run: 11 environments, 2,816 prompts, one node
+DATA_TAG=small bash scripts/04_train.sh
+python3 tools/tb_scalars.py /sadata/hkunjir/llm-training-data/rl/runs/lightning35-grpo-small envs
+```
+
+Every value in `env.sh` can be overridden inline, and extra arguments to `04_train.sh` are NeMo-RL overrides:
+
+```bash
+DATA_TAG=small RUN_NAME=lr2e-6 bash scripts/04_train.sh policy.megatron_cfg.optimizer.lr=2e-6
+DATA_TAG=small NNODES=2 bash scripts/04_train.sh grpo.num_prompts_per_step=64
+DRY_RUN=1 DATA_TAG=small bash scripts/04_train.sh        # print sbatch + driver command only
+```
+
+---
+
+## Versions
+
+| | Used here | Recipe document | Why |
+|---|---|---|---|
+| NeMo-RL image | `nvcr.io/nvidia/nemo-rl:v0.8.0` | `nemo-rl:v0.4.0.nemotron_3_5_lightning` | latest release (Nov 2026); the recipe's tag was never published to nvcr.io |
+| NeMo Gym image | `nvcr.io/nvidia/nemo-gym:v0.7.0` | — | latest release |
+| Gym inside NeMo-RL | submodule at Gym `v0.7.0` (commit 1f8afc71) | — | NeMo-RL v0.8.0 pins exactly the Gym v0.7.0 tag, so the two images are a matched pair |
+| Policy | `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` | Lightning SFT checkpoint | the SFT checkpoint is not public; see below |
+| RL blend | `nvidia/Nemotron-RL-Lightning-Training-Blend` | `nvidia/Nemotron-3.5-Lightning-RL-Training-Blend` | the recipe's name does not exist on the Hub; this is the public blend the NeMo-RL Lightning guide uses |
+
+Bump both images together (`NEMO_RL_VERSION`, `NEMO_GYM_VERSION` in `env.sh`): check which Gym tag the new
+NeMo-RL pins (`git ls-tree <tag> 3rdparty/Gym-workspace/Gym`), re-run 00 and 00b, and diff
+`configs/rl/base/` against the new release's `examples/nemo_gym/grpo_nanov3.yaml`.
+
+**Starting checkpoint.** The recipe starts RL from the Lightning SFT checkpoint, which NVIDIA has not released.
+The public `NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16` is the *finished* model (SFT + RL), so GRPO on it
+exercises the whole pipeline but continues training an already-RL'd model. Point `POLICY_MODEL_DIR` at any
+HF-format checkpoint to start from your own SFT instead (e.g. an export of an SFT run, see
+[Other models](#other-models)).
+
+---
+
+## Storage layout
+
+| | Path | Role |
+|---|---|---|
+| **PFS** (`/sadata`) | `$WORK_ROOT` = `/sadata/hkunjir/llm-training-data` | shared with the SFT project: images, HF models, datasets |
+| | `$RL_ROOT` = `$WORK_ROOT/rl` | everything this project produces |
+| **Node-local NVMe** | `$SCRATCH_ROOT` = `/raid/hkunjir` | image staging, compile caches (vLLM/Triton/Inductor), enroot copies |
+| **Code** | `$PROJECT_ROOT` = this repo | mounted read-only into every container |
+
+```
+/sadata/hkunjir/llm-training-data/                       <- $WORK_ROOT
+├── containers/
+│   ├── nemo-rl_v0.8.0.sqsh (+ .info)                    00: as pulled
+│   ├── nemo-rl_v0.8.0-gymvenvs.sqsh (+ .info)           00b: + prebuilt Gym venvs  <- $CONTAINER_SQSH
+│   └── nemo-gym_v0.7.0.sqsh (+ .info)                   00: standalone Gym
+├── hf/
+│   ├── models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/               $POLICY_MODEL_DIR
+│   └── datasets/nvidia/Nemotron-RL-Lightning-Training-Blend/            $RL_RAW_DIR
+│       ├── rlvr.jsonl, fill_placeholders.py, README.md                  as published
+│       └── filled/rlvr.jsonl, agent_stats.json                          $RL_FILLED_JSONL
+└── rl/                                                  <- $RL_ROOT
+    ├── data/<DATA_TAG>/{train,validation}.jsonl, manifest.json          $RL_DATA_DIR
+    ├── runs/<RUN_NAME>/                                                 $RUN_DIR
+    │   ├── run_info.json            what the run started from
+    │   ├── checkpoints/step_N/      $CKPT_DIR
+    │   ├── logs/exp_NNN/            NeMo-RL logs, tensorboard, Gym rollouts (per attempt)
+    │   └── slurm/<jobid>.out, <jobid>-logs/ray-driver.log, ray-head.log, ...
+    ├── cache/hf, cache/megatron     HF cache; the one-off HF -> Megatron conversion of the policy
+    └── logs/slurm/                  logs of run_on_node.sh BATCH=1 jobs
+```
+
+---
+
+## Step 0 — Images
+
+`00_build_containers.sh` pulls both images with `enroot import` on node-local NVMe and copies the `.sqsh` to
+`/sadata`. The NGC key is read from `.ngc_creds` into a throw-away enroot config directory, so
+`~/.config/enroot` is never touched and the key never appears on a command line or in a log.
+
+`00b_bake_gym_venvs.sh` adds the NeMo Gym server venvs to the NeMo-RL image. Every Gym environment runs in
+its own uv venv; the release image ships none (its `NEMO_GYM_PREFETCH_CONFIGS` build arg is empty), so
+without this each job would spend minutes building them from PyPI/GitHub on every node. It runs exactly the
+command NeMo-RL's Dockerfile runs for `NEMO_GYM_PREFETCH_CONFIGS` (`examples/nemo_gym/prefetch_venvs.py`, same
+uv settings) for every self-contained environment this project knows, then re-squashes the container with
+`enroot export`. `env.sh` picks the baked image automatically once it exists. An environment added later still
+works without re-baking; its venv is just built at job start.
+
+---
+
+## Step 1 — Model
+
+`01_fetch_model.sh` downloads `POLICY_HF_ID` with the `hf` CLI into `$WORK_ROOT/hf/models/<name>` and checks
+every shard listed in the index is present. Lightning: 52 layers (Mamba-2, attention, MoE), hidden 2688, 128
+routed experts (top-6), one MTP layer, 131k vocab, 262k context.
+
+The first training job converts the HF weights to a Megatron checkpoint under `rl/cache/megatron` (shared, so
+every node of a multi-node job reads the same one) and reuses it afterwards.
+
+---
+
+## Step 2 — The RL blend
+
+`02_fetch_data.sh` downloads `nvidia/Nemotron-RL-Lightning-Training-Blend` (92,684 NeMo Gym records, ordered
+easy → hard by profiled pass rate) and runs the blend's own `fill_placeholders.py` (isolated: `python -I`, its
+own uv env), which restores the 2,746 math rows that only point into `BytedTsinghua-SIA/DAPO-Math-17k` and
+`Skywork/Skywork-OR1-RL-Data`. It ends by printing rows per Gym agent (`filled/agent_stats.json`).
+
+Every row names its environment in `agent_ref.name`. What each one needs decides where it can run:
+
+| Environments | Rows | Reward from | Runs on |
+|---|---:|---|---|
+| `math_with_judge` (judge off), `code_gen`, `mcqa`, `instruction_following`, `structured_outputs_v3`, `calendar`, tool use ×3 (`single_step…`, `swe_pivot…`, `toolcall_schema…`), `citation_format`, `freeform_formatting` | 69,907 (75%) | local verifiers: math-verify, unit tests, schema checks, argument comparison | any node, here |
+| `genrm_simple_agent` (+`_reasoning_off`) | 11,070 | GenRM judge (`Nemotron-3-Ultra-550B-A55B-GenRM`, 8×TP8 in the reference run) | needs judge nodes |
+| `abstention`, `multichallenge` | 8,304 | LLM judge (`Qwen3-235B-A22B` in the reference run) | needs judge nodes |
+| `jailbreak_*` | 3,403 | safety judge (`Nemotron-Content-Safety-Reasoning-4B`) | needs a judge GPU |
+
+The recipe document's six environments are all self-contained; of them, `workplace_assistant` has no rows in
+the public blend and the blend's structured-output rows use `structured_outputs_v3` rather than
+`structured_outputs_json`. `tools/prepare_rl_data.py` knows every agent and refuses one whose judge or sandbox
+is not available (list it under `"allow_needs"` once it is served).
+
+---
+
+## Step 3 — Subsets (`DATA_TAG`)
+
+`configs/data/<DATA_TAG>.json` picks agents, rows per agent, a validation hold-out and filters;
+`03_prepare_data.sh` writes `train.jsonl` / `validation.jsonl` (rows as published minus the stale
+`_ng_task_index`/`_ng_rollout_index`, agents interleaved, seeded) and
+a `manifest.json` with the counts and the exact Gym `config_paths` those agents need. Training loads only
+those environments.
+
+| `DATA_TAG` | Agents | Train / val | Filters |
+|---|---|---:|---|
+| `smoke` | the recipe's 5 present in the blend | 160 / 20 | prompt ≤ 2k tokens, profiled pass rate in [0.1, 0.9] |
+| `small` | all 11 self-contained | 2,816 / 176 | prompt ≤ 8k tokens, pass rate in [0.05, 0.95] |
+
+The pass-rate filter drops prompts the profiling model always or never solved: under GRPO they give every
+rollout the same reward, hence zero advantage. Add a file for a bigger subset (`"agents": {"…": "all"}` takes
+every eligible row).
+
+---
+
+## Step 4 — Training
+
+```bash
+DATA_TAG=smoke CONFIG_FILE=configs/rl/lightning35_smoke.yaml bash scripts/04_train.sh
+DATA_TAG=small bash scripts/04_train.sh
+```
+
+`04_train.sh` runs on the login node: it checks the inputs, records the run (`run_info.json`), and submits
+`scripts/rl_job.sbatch`, which checks every node (8 GPUs visible, none busy outside Slurm) and hands over to
+**NeMo-RL's own `ray.sub`** (vendored from v0.8.0). `ray.sub` starts a Ray head and workers in pyxis
+containers on all allocated nodes and runs the GRPO driver
+(`/opt/nemo-rl/examples/nemo_gym/run_grpo_nemo_gym.py`) on the head. The same path serves 1 and N nodes.
+
+### Configs
+
+`configs/rl/` (layered with NeMo-RL's `defaults:` inheritance, later wins):
+
+1. `base/grpo_nanov3.nemo-rl-v0.8.0.yaml` — NeMo-RL v0.8.0's Nano3 GRPO + Gym config, vendored unchanged. The
+   Nemotron Lightning recipe is derived from it (same structure, same environment list).
+2. `lightning35_1n8g.yaml` — the Lightning recipe's values on one 8×H200 node (the default `CONFIG_FILE`).
+3. `lightning35_smoke.yaml` — 3 steps, 8×8 rollouts, 8k tokens, weights-only save.
+4. `lightning35_recipe_32n.yaml` — the recipe at its published scale (32 nodes).
+5. Launcher overrides (model, data, Gym environments, output dirs, `NNODES`, W&B), then yours.
+
+What stays the recipe's and what is resized for one node:
+
+| | Recipe (32 × 8 GPU) | `lightning35_1n8g` (1 × 8 H200) |
+|---|---|---|
+| Algorithm | GRPO, sync, leave-one-out baseline, reward normalisation, no overlong filtering | same |
+| Loss | clip 0.2 / 0.28, on-policy KL approx., IS correction, TIS (5, min 0.2), token-level, KL penalty 0 | same |
+| Optimizer | Adam lr 4e-6 constant, 10 warm-up steps from 4e-7, wd 0, β 0.9/0.999, clip 1.0 | same |
+| MoE / MTP | router frozen, aux-loss-free, fp32 router; MTP head trained (depth 5, ×0.3, detached) | same |
+| Prompts × generations | 512 × 16 = 8,192 per step | 32 × 16 = 512 |
+| Max sequence | 73,728 | 16,384 |
+| Megatron TP / CP / EP / PP | 4 / 4 / 16 / 1, SP | 2 / 1 / 8 / 1, SP |
+| vLLM | TP 4, 0.5 memory, colocated | TP 4, 0.5 memory, colocated |
+| Validation | every 5 steps | every 10 steps and at the end |
+| Checkpoints | every 10 steps, keep all | every 10 steps, keep best 3 (~450 GB each with optimizer state) |
+
+### Multi-node
+
+```bash
+DATA_TAG=small NNODES=2 bash scripts/04_train.sh grpo.num_prompts_per_step=64
+```
+
+`NNODES` sets the allocation and `cluster.num_nodes`. Megatron keeps TP2/EP8 inside a node and data parallelism
+grows across nodes; vLLM gets more replicas. Scale `grpo.num_prompts_per_step` with the node count
+(`train_global_batch_size` follows). For long rollouts (the recipe's 73k tokens) switch to
+`lightning35_recipe_32n.yaml`'s parallelism (TP4, CP4, EP16). The node check, shared Megatron conversion and
+node-local compile caches are already multi-node safe.
+
+To add judge-based environments later (GenRM, the LLM judges), serve the judge models on extra nodes and
+point the environments at them, as NeMo-RL's `examples/nemo_gym/nemotron-3.5-lightning/lightning35_launch.sh`
+does for the 86-node reference run; then list the agents' needs under `"allow_needs"` in the data config.
+
+### Resume, W&B, interactive
+
+- **Resume.** Resubmitting the same command continues from the latest checkpoint in `CKPT_DIR`. A run is tied
+  to its data and starting model; a mismatch is refused (`RL_ADOPT_RUN=1` to override).
+- **Time-boxed jobs.** With `WALLTIME=HH:MM:SS`, also pass
+  `'checkpointing.checkpoint_must_save_by="00:HH:MM:SS"'` about 25–30 min shorter (setup ~4 min, final
+  save ~3 min, plus one step of margin): the run saves and exits cleanly, and the next submission resumes.
+  A full checkpoint of this model is 368 GB; `keep_top_k: 3` keeps ~1.1 TB per run.
+- **W&B** is on when `WANDB_PROJECT` is set (default `lightning35-rl`, entity `harshadkunjir-nvidia`;
+  `WANDB_PROJECT=` turns it off). The key is read from `.wandb_creds` *inside the container* at run time, so
+  it is never in the job environment, the driver script or a log. TensorBoard is always written under
+  `logs/exp_NNN/`.
+- **Metrics in the terminal.** `tools/tb_scalars.py` reads those TensorBoard files with the standard library
+  only (login node is fine, it is instant):
+  ```bash
+  python3 tools/tb_scalars.py $RUN_DIR            # per step: reward, KL error, gen. length, truncation, val accuracy
+  python3 tools/tb_scalars.py $RUN_DIR envs       # mean reward per Gym environment per step (train + validation)
+  python3 tools/tb_scalars.py $RUN_DIR -m 'mtp_1_acceptance|grad_norm'   # any tags; `tags` lists them all
+  ```
+  With the 1-node config, `logs/exp_NNN/train_data_step*.jsonl` also holds every rollout (environment,
+  reward, real length in `input_lengths`, `token_ids` padded to the max length; the text field is empty).
+- **Interactive.** `INTERACTIVE=1 bash scripts/04_train.sh` starts the Ray cluster with no driver;
+  `bash $RUN_DIR/<jobid>-attach.sh` opens a shell in the head container, where
+  `bash $RUN_DIR/driver_command.sh` starts training by hand.
+
+---
+
+## Other models
+
+Nothing in the pipeline is Lightning-specific except `configs/rl/lightning35_*.yaml`:
+
+```bash
+POLICY_HF_ID=Qwen/Qwen3-30B-A3B-Instruct-2507 bash scripts/run_on_node.sh scripts/01_fetch_model.sh
+POLICY_MODEL_DIR=$WORK_ROOT/hf/models/Qwen3-30B-A3B-Instruct-2507 RUN_NAME=qwen3-30b-small DATA_TAG=small \
+  CONFIG_FILE=configs/rl/<your-config>.yaml bash scripts/04_train.sh
+```
+
+A new model's config typically starts from `base/grpo_nanov3.nemo-rl-v0.8.0.yaml` (or another NeMo-RL
+recipe under `/opt/nemo-rl/examples/configs/recipes/llm/`) and sets parallelism, the MoE block (drop
+`mtp_*` for models without MTP), the vLLM reasoning/tool parsers matching its chat template, and sequence
+length. Your own SFT checkpoint is just another HF directory in `POLICY_MODEL_DIR`.
+
+---
+
+## Known issues (all handled here)
+
+Found while bringing this up on req-709; listed because the symptoms point nowhere near the cause.
+
+| Symptom | Cause | Where it is handled |
+|---|---|---|
+| `enroot import` of `nemo-rl:v0.8.0` never finishes; two layers restart forever | `enroot.conf` caps a layer transfer at 1200 s; the image has 20.8 GB and 13.1 GB layers and nvcr.io gives ~10–15 MB/s per connection | `00_build_containers.sh` sets `ENROOT_TRANSFER_TIMEOUT=7200` |
+| Ray/uv/Gym fail writing under `/opt` or `$HOME` in the job | `enroot.conf` sets `ENROOT_ROOTFS_WRITABLE=no`, so pyxis containers are read-only | `ray.sub` gets `--container-writable` through its one local change (`EXTRA_SRUN_ARGS`) |
+| vLLM: `Failed to load module 'nano_v3_reasoning_parser' … No such file` | the plugin path in NeMo-RL's configs is relative and resolved against the Ray worker's cwd, which under `ray.sub` is the submit dir (the run dir), not `/opt/nemo-rl` | absolute path in `lightning35_1n8g.yaml` |
+| `ValueError: Expected one _ng_task_index per prompt group` after the first rollouts | the public blend's rows still carry `_ng_task_index`/`_ng_rollout_index` from NVIDIA's profiling; Gym reserves both and synchronous GRPO groups by them (the upstream run is async, whose collector overwrites them) | `prepare_rl_data.py` drops them |
+| Every job builds Gym venvs for minutes | the release image ships none | `00b_bake_gym_venvs.sh` |
+| `[ERROR] 'loss' is part of …OutputWithPast.__init__'s signature, but not documented` (many) at worker start | transformers docstring checks in the Megatron worker venv | harmless, ignore |
+| `Error in GPU monitoring collection loop` / `Error during policy shutdown: sys.meta_path is None` at the very end | interpreter shutdown ordering | harmless, the job exits 0 |
+
+---
+
+## Status
+
+Tested 2026-11-29/30 on req-709 (exp-blr-dgxh200-02, 8× H200):
+
+- Images pulled (`nemo-rl_v0.8.0.sqsh` 77 GB, `nemo-gym_v0.7.0.sqsh` 25 GB; squashfs is uncompressed on
+  this cluster) and baked (`nemo-rl_v0.8.0-gymvenvs.sqsh`, +2.5 GB of Gym venvs, 6.5 min).
+- Model and blend downloaded; 2,746 placeholder rows restored; `smoke` and `small` built.
+- **Smoke run (job 9015): 3/3 GRPO steps, validation, checkpoint, exit 0 in 15.5 min** — 8 prompts × 8
+  rollouts on 5 environments, 8k tokens:
+
+  | step | avg reward | gen. KL error | mean gen. length | step time |
+  |---:|---:|---:|---:|---:|
+  | 1 | 0.500 | 0.0044 | 5,271 | 239 s (incl. first-step compile) |
+  | 2 | 0.297 | 0.0030 | 5,251 | 139 s |
+  | 3 | 0.328 | 0.0034 | 6,366 | 236 s (incl. 35 s save) |
+
+  Validation at step 3 (20 prompts): 0.35 — instruction_following 3/4, code_gen 2/4, mcqa 1/4,
+  structured_outputs 1/4, math 0/4 (long reasoning against the 8k cap). Generation-vs-training KL error
+  stays at ~0.003–0.004, i.e. vLLM and Megatron agree on the policy (refit and the MTP/MoE settings are
+  consistent). Throughput: generation ~1,000 tokens/s/GPU, training ~3,100–3,500 tokens/s/GPU. The
+  weights-only checkpoint (62 GB) and the one-off HF → Megatron conversion (62 GB, `rl/cache/megatron`) are in place.
+  W&B: `harshadkunjir-nvidia/lightning35-rl`.
+- Start-up: Ray head 22 s once the image is unpacked on the node (~2 min the first time), Gym's 16
+  servers ready in under a minute from the baked venvs.
+
+- **First real run (job 9046, 2026-11-30): `small` × `lightning35_1n8g`, 2 h wall-clock, 13 GRPO steps,
+  exit 0 in 1 h 35 min** — 32 prompts × 16 rollouts on 11 environments, 16k tokens, launched as
+  ```bash
+  DATA_TAG=small WALLTIME=02:00:00 bash scripts/04_train.sh \
+      'checkpointing.checkpoint_must_save_by="00:01:30:00"' grpo.val_at_start=true
+  ```
+  `checkpoint_must_save_by` (DD:HH:MM:SS, counted from the start of the training loop, i.e. after the
+  ~3.5 min setup) makes NeMo-RL save and stop once the next step would cross it, so a time-boxed job ends
+  with a checkpoint instead of being killed. It stopped after step 13 as planned.
+
+  | | |
+  |---|---|
+  | validation (176 prompts × 4) | 0.571 at step 0 → 0.575 at step 10 (flat: 10 steps at lr 4e-6 on an already-RL'd model) |
+  | train reward per step | 0.41–0.62, no trend yet (each environment gets only 1–7 prompts per step) |
+  | gen. KL error / grad norm | 0.003–0.006 / 0.11–0.20 throughout — stable |
+  | step time | 290–430 s; 724 s with validation + checkpoint |
+  | throughput (per GPU) | generation ~3,100 tokens/s, training ~6,500 tokens/s |
+  | MTP head acceptance (depth 1) | 80–85 % |
+  | checkpoints | `step_10`, `step_13`: 368 GB each (weights + optimizer); save is async, 45–150 s blocking |
+  | logs | 4.7 GB, mostly `train_data_step*.jsonl` (~380 MB/step) |
+
+  `python3 tools/tb_scalars.py <run dir> envs` gives the per-environment tables.
+  **At 16k tokens, math and code_gen give no training signal:** 100 % of math and 88–100 % of code_gen
+  rollouts hit the length cap mid-reasoning and score 0 (validation 0.05–0.16), while the other nine
+  environments finish well inside it (tool-use answers are 0.1–1.6k tokens). The recipe runs 73,728 tokens.
+  On one node either raise `policy.max_total_sequence_length` (32k needs testing for memory: try CP=2) or
+  leave `math_with_judge`/`code_gen` out of the subset.
+
+Not run yet: multi-node, `05_gym_check.sh`, `06_export_hf.sh`.
+
+---
+
+## Repository layout
+
+```
+env.sh                               every path and knob
+configs/
+  rl/base/grpo_nanov3.nemo-rl-v0.8.0.yaml   NeMo-RL v0.8.0's Nano3 GRPO+Gym config (vendored)
+  rl/lightning35_1n8g.yaml           the recipe on one 8xH200 node (default)
+  rl/lightning35_smoke.yaml          3-step smoke test
+  rl/lightning35_recipe_32n.yaml     the recipe at 32 nodes
+  data/{smoke,small}.json            DATA_TAG subsets of the blend
+scripts/
+  run_on_node.sh                     run any step on a compute node (srun, or sbatch with BATCH=1)
+  common.sh                          login-node guard, throw-away enroot credentials
+  container.sh, quiet.rc             enroot wrapper for one-node steps (bake, check, export, shell)
+  00_build_containers.sh             nvcr.io -> nemo-rl / nemo-gym .sqsh
+  00b_bake_gym_venvs.sh              nemo-rl .sqsh + prebuilt Gym venvs
+  01_fetch_model.sh                  HF policy model
+  02_fetch_data.sh                   Lightning RLVR blend + fill_placeholders.py
+  03_prepare_data.sh                 DATA_TAG subset + manifest
+  04_train.sh                        submit a GRPO run (login node)
+  rl_job.sbatch                      batch script: per-node checks, then ray.sub
+  ray.sub                            NeMo-RL v0.8.0's Ray-on-Slurm launcher (+ EXTRA_SRUN_ARGS hook)
+  05_gym_check.sh                    Gym environments' own tests in the nemo-gym image
+  06_export_hf.sh                    RL checkpoint -> HF
+  watch.sh                           follow a training job
+tools/
+  prepare_rl_data.py                 blend stats; subset build; agent -> Gym config map
+  tb_scalars.py                      run metrics (overall, per environment) from TensorBoard logs
+```
+
+## References
+
+- [Nemotron Lightning 3.5 RL recipe](https://github.com/NVIDIA-NeMo/Nemotron/blob/main/docs/nemotron/lightning35/rl.md) ·
+  [recipe config](https://github.com/NVIDIA-NeMo/Nemotron/blob/main/src/nemotron/recipes/lightning35/stage2_rl/config/default.yaml)
+- [NeMo-RL Lightning guide](https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/models/nemotron/nemotron-3.5-lightning.md) ·
+  [GRPO](https://docs.nvidia.com/nemo/rl/latest/guides/grpo.html) · [NeMo Gym](https://github.com/NVIDIA-NeMo/Gym)
+- [RL blend](https://huggingface.co/datasets/nvidia/Nemotron-RL-Lightning-Training-Blend) ·
+  [model](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16)
