@@ -1,0 +1,218 @@
+# =============================================================================
+# Nemotron 3.5 Lightning (30B-A3B) GRPO + NeMo Gym -- one node of 8x H200.
+#
+# What this is: the Nemotron Lightning 3.5 RL recipe
+#   (NVIDIA-NeMo/Nemotron docs/nemotron/lightning35/rl.md,
+#    src/nemotron/recipes/lightning35/stage2_rl/config/default.yaml)
+# re-based onto NeMo-RL v0.8.0's own Nano3 Gym config (base/, vendored) and
+# sized for a single node. Algorithmic settings are the recipe's; what changes
+# is only what has to change to fit 8 GPUs instead of 256:
+#
+#   setting                     recipe (32 nodes)      here (1 node)
+#   prompts x generations       512 x 16 = 8192        32 x 16 = 512
+#   max_total_sequence_length   73728                  16384
+#   Megatron TP / CP / EP / PP  4 / 4 / 16 / 1         2 / 1 / 8 / 1
+#   vLLM TP, memory             4, 0.5 (colocated)     4, 0.5 (colocated)
+#   code_gen processes          1024                   64
+#
+# Everything a run varies (model path, data, Gym environments, output dirs,
+# node count, logging) is set by scripts/04_train.sh on the command line, so
+# this file holds no paths. Scale to N nodes with NNODES=N: Megatron keeps
+# TP2/EP8 and data parallelism grows; raise grpo.num_prompts_per_step with it
+# (train_global_batch_size follows).
+#
+# Values are layered: base/grpo_nanov3.nemo-rl-v0.8.0.yaml < this file <
+# launcher overrides < your key=value overrides.
+# =============================================================================
+defaults: base/grpo_nanov3.nemo-rl-v0.8.0.yaml
+
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 16
+  val_num_generations_per_prompt: 4
+  max_rollout_turns: 1
+  max_num_epochs: 1
+  max_num_steps: 1000000
+  normalize_rewards: true
+  use_leave_one_out_baseline: true
+  val_period: 10
+  val_at_start: false
+  val_at_end: true
+  # Recipe: truncated generations stay in the loss (the base Nano3 config filters them).
+  overlong_filtering: false
+  seed: 42
+  async_grpo:
+    enabled: false
+
+loss_fn:
+  reference_policy_kl_penalty: 0
+  reference_policy_kl_type: k3
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.28
+  use_on_policy_kl_approximation: true
+  use_importance_sampling_correction: true
+  sequence_level_importance_ratios: false
+  token_level_loss: true
+  # Truncated importance sampling against vLLM/Megatron mismatch (recipe values).
+  truncated_importance_sampling_ratio: 5
+  truncated_importance_sampling_ratio_min: 0.2
+  truncated_importance_sampling_type: tis
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: null              # set by the launcher (RUN_DIR/checkpoints)
+  metric_name: "val:total_reward/mean"
+  higher_is_better: true
+  # A full checkpoint with optimizer state is 368 GB for this model (measured); keep a few.
+  keep_top_k: 3
+  save_period: 10
+  checkpoint_must_save_by: null
+  save_optimizer: true
+
+policy:
+  model_name: null                  # set by the launcher (POLICY_MODEL_DIR)
+  tokenizer:
+    name: ${policy.model_name}
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step}, ${grpo.num_generations_per_prompt}}
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 16384
+  precision: "bfloat16"
+  logprob_chunk_size: 2048
+
+  megatron_cfg:
+    enabled: true
+    empty_unused_memory_level: 1
+    activation_checkpointing: true
+    tensor_model_parallel_size: 2
+    expert_tensor_parallel_size: 1
+    expert_model_parallel_size: 8
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 1
+    sequence_parallel: true
+    # MoE: router frozen, aux-loss-free (recipe).
+    freeze_moe_router: true
+    moe_router_dtype: "fp32"
+    moe_router_load_balancing_type: "none"
+    moe_router_bias_update_rate: 1e-3
+    moe_router_enable_expert_bias: true
+    moe_permute_fusion: true
+    moe_enable_deepep: false
+    moe_token_dispatcher_type: "alltoall"
+    moe_aux_loss_coeff: 0.0
+    apply_rope_fusion: true
+    defer_fp32_logits: true
+    use_fused_weighted_squared_relu: true
+    # Lightning ships one recursively shared MTP layer; the recipe keeps the
+    # MTP head training during RL (depth 5, loss x0.3, detached from the trunk).
+    mtp_loss_scaling_factor: 0.3
+    mtp_use_repeated_layer: true
+    mtp_num_layers: 5
+    mtp_detach_heads: true
+    optimizer:
+      optimizer: "adam"
+      lr: 4.0e-6
+      min_lr: 4.0e-6
+      weight_decay: 0.0
+      adam_beta1: 0.9
+      adam_beta2: 0.999
+      adam_eps: 1e-8
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: true
+    scheduler:
+      lr_decay_style: "constant"
+      lr_warmup_iters: 10
+      lr_warmup_init: 4.0e-7
+      override_opt_param_scheduler: true
+
+  sequence_packing:
+    enabled: true
+    algorithm: "modified_first_fit_decreasing"
+    sequence_length_round: 64
+
+  max_grad_norm: 1.0
+
+  generation:
+    backend: "vllm"
+    max_new_tokens: ${policy.max_total_sequence_length}
+    temperature: 1.0
+    top_p: 1.0
+    top_k: null
+    vllm_cfg:
+      tensor_parallel_size: 4
+      pipeline_parallel_size: 1
+      expert_parallel_size: 1
+      gpu_memory_utilization: 0.5
+      max_model_len: ${policy.max_total_sequence_length}
+      enforce_eager: false
+      # Lightning's reasoning format (<think>...</think>) and tool calls.
+      # Absolute: vLLM resolves the plugin against the Ray worker's working
+      # directory, which under ray.sub is the job's submit dir (the run dir),
+      # not /opt/nemo-rl as in upstream launches from a NeMo-RL checkout.
+      reasoning_parser_plugin: /opt/nemo-rl/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py
+      http_server_serving_chat_kwargs:
+        enable_auto_tools: true
+        tool_parser: qwen3_coder
+        reasoning_parser: nano_v3
+    vllm_kwargs:
+      mamba_ssm_cache_dtype: "float32"
+    colocated:
+      enabled: true
+
+data:
+  shuffle: false
+  num_workers: 1
+  train:
+    data_path: null                 # set by the launcher (RL_DATA_DIR/train.jsonl)
+  validation:
+    data_path: null                 # set by the launcher (RL_DATA_DIR/validation.jsonl)
+  default:
+    dataset_name: NemoGymDataset
+    env_name: "nemo_gym"
+    processor: "nemo_gym_data_processor"
+
+env:
+  should_use_nemo_gym: true
+  # false = write logs/exp_NNN/train_data_step*.jsonl: one row per rollout
+  # with agent_ref, reward, token_ids, logprobs and advantages (the text field
+  # is empty for Gym rollouts -- decode token_ids with the tokenizer). Gives
+  # per-environment rewards on small runs; ~0.75 MB per rollout, i.e. ~380 MB
+  # per step at 32x16. The base (and the 32-node config) set true to skip it.
+  # (Name reads backwards: true means Gym owns logging and NeMo-RL skips it.)
+  should_log_nemo_gym_responses: false
+  nemo_gym:
+    # config_paths is set by the launcher from RL_DATA_DIR/manifest.json, i.e.
+    # exactly the environments the prepared data uses (always starting with
+    # responses_api_models/vllm_model/configs/vllm_model_for_training.yaml).
+    math_with_judge:
+      resources_servers:
+        math_with_judge:
+          judge_model_server:
+            name: policy_model
+          # Recipe: math-verify only, no LLM judge.
+          should_use_judge: false
+    code_gen:
+      resources_servers:
+        code_gen:
+          num_processes: 64
+          unit_test_timeout_secs: 10
+          debug: false
+
+logger:
+  log_dir: null                     # set by the launcher (RUN_DIR/logs)
+  num_val_samples_to_print: 0
+  wandb_enabled: false              # the launcher turns it on when WANDB_PROJECT is set
+  tensorboard_enabled: true
+  mlflow_enabled: false
+  swanlab_enabled: false
+  monitor_gpus: true
+  wandb:
+    project: "lightning35-rl"
+    name: "lightning35-grpo"
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1                      # set by the launcher (NNODES)

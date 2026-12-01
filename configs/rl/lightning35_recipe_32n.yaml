@@ -1,0 +1,55 @@
+# =============================================================================
+# The Nemotron Lightning 3.5 RL recipe at its published scale: 32 nodes x 8
+# GPUs, synchronous GRPO, colocated vLLM, six self-contained Gym environments.
+# Values from NVIDIA-NeMo/Nemotron
+#   src/nemotron/recipes/lightning35/stage2_rl/config/default.yaml
+# on top of the single-node config, so the two only differ in scale.
+#
+#   NNODES=32 WALLTIME=24:00:00 DATA_TAG=<full> \
+#   CONFIG_FILE=configs/rl/lightning35_recipe_32n.yaml bash scripts/04_train.sh
+#
+# For 2-16 nodes start from lightning35_1n8g.yaml instead (NNODES=N, raise
+# grpo.num_prompts_per_step) and move to this file's parallelism once the
+# sequence length goes up: 73,728-token rollouts need CP=4 and TP=4.
+# =============================================================================
+defaults: lightning35_1n8g.yaml
+
+grpo:
+  num_prompts_per_step: 512
+  num_generations_per_prompt: 16        # train_global_batch_size 8192
+  val_period: 5
+  val_batch_size: 256
+
+checkpointing:
+  save_period: 10
+  keep_top_k: 1000000
+  checkpoint_must_save_by: "00:03:40:00"
+
+policy:
+  max_total_sequence_length: 73728
+  megatron_cfg:
+    tensor_model_parallel_size: 4
+    context_parallel_size: 4
+    expert_model_parallel_size: 16
+    pipeline_model_parallel_size: 1
+    distributed_data_parallel_config:
+      overlap_grad_reduce: true
+      overlap_param_gather: true
+  # Load-balanced CP splits each sequence into 2*CP chunks; SP adds TP.
+  make_sequence_length_divisible_by: ${mul:${mul:${policy.megatron_cfg.tensor_model_parallel_size}, ${policy.megatron_cfg.context_parallel_size}}, 2}
+  generation:
+    vllm_cfg:
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.5
+
+env:
+  # 8,192 rollouts per step: skip the per-step rollout JSONL dump.
+  should_log_nemo_gym_responses: true
+  nemo_gym:
+    code_gen:
+      resources_servers:
+        code_gen:
+          num_processes: 1024
+
+cluster:
+  num_nodes: 32

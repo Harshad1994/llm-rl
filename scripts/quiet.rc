@@ -1,0 +1,20 @@
+#! /bin/bash
+# ---------------------------------------------------------------------------
+# Minimal enroot command script, passed via `enroot start --rc`.
+#
+# It replaces the NGC image's entrypoint, whose entrypoint.d/ hooks print ~30
+# lines of banner and licence text before *every* command. That noise buries
+# the output of anything you actually run.
+#
+# Dropping the entrypoint is safe: the image's ENV (PATH, CUDA_HOME, ...) is
+# baked into the container's environment by enroot at import time, not by the
+# entrypoint. Verified inside the container with this rc in place:
+#   (verified in the SFT project with nemo:26.02; same mechanism here)
+#   CUDA_HOME    -> /usr/local/cuda
+#   torch.cuda.device_count() -> 8
+#
+# The hooks it skips are diagnostics only (driver/SM version checks, a /dev/shm
+# size check, and a peer-memory check that false-positives under enroot). Set
+# CONTAINER_VERBOSE=1 to get them back.
+# ---------------------------------------------------------------------------
+exec "$@"

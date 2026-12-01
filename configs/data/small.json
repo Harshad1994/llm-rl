@@ -1,0 +1,21 @@
+{
+  "description": "First real single-node runs. Every environment in the public Lightning blend that needs no external judge or sandbox: the recipe's five plus calendar scheduling, conversational tool use (four variants) and format verification (citation, free-form). 256 train + 16 validation prompts each, prompts up to 8k tokens.",
+  "seed": 42,
+  "validation_per_agent": 16,
+  "max_input_tokens": 8192,
+  "pass_rate_range": [0.05, 0.95],
+  "keep_missing_pass_rate": true,
+  "agents": {
+    "math_with_judge_simple_agent": 256,
+    "code_gen_simple_agent": 256,
+    "mcqa_simple_agent": 256,
+    "instruction_following_simple_agent": 256,
+    "structured_outputs_v3_simple_agent": 256,
+    "calendar_simple_agent": 256,
+    "single_step_tool_use_with_argument_comparison_agent": 256,
+    "swe_pivot_single_step_tool_use_with_argument_comparison_agent": 256,
+    "toolcall_schema_single_step_tool_use_with_argument_comparison_agent": 256,
+    "citation_format_simple_agent": 256,
+    "freeform_formatting_simple_agent": 256
+  }
+}

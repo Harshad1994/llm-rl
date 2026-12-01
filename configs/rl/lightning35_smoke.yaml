@@ -1,0 +1,27 @@
+# =============================================================================
+# Smoke test of the whole loop on one node: a few GRPO steps with short
+# rollouts. Proves the image, model load (HF -> Megatron conversion), vLLM
+# colocation + refit, every Gym environment in the data, a weights-only save
+# and validation -- not that anything learns.
+#
+#   DATA_TAG=smoke CONFIG_FILE=configs/rl/lightning35_smoke.yaml bash scripts/04_train.sh
+# =============================================================================
+defaults: lightning35_1n8g.yaml
+
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8         # 64 rollouts per step
+  val_num_generations_per_prompt: 1
+  max_num_steps: 3
+  val_period: 1000                      # validate once, at the end
+  val_at_end: true
+
+checkpointing:
+  save_period: 3
+  # Weights only (~60 GB) to prove the save path; the optimizer state would
+  # add ~380 GB.
+  save_optimizer: false
+  keep_top_k: 1
+
+policy:
+  max_total_sequence_length: 8192

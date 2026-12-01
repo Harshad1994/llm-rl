@@ -1,0 +1,15 @@
+{
+  "description": "Smoke test. The self-contained environments of the Nemotron Lightning 3.5 RL recipe that the public blend uses (math with the LLM judge off, code_gen, mcqa, instruction_following, structured_outputs v3): 32 train + 4 validation prompts each, short prompts, prompts the profiling model neither always nor never solved.",
+  "seed": 42,
+  "validation_per_agent": 4,
+  "max_input_tokens": 2048,
+  "pass_rate_range": [0.1, 0.9],
+  "keep_missing_pass_rate": true,
+  "agents": {
+    "math_with_judge_simple_agent": 32,
+    "code_gen_simple_agent": 32,
+    "mcqa_simple_agent": 32,
+    "instruction_following_simple_agent": 32,
+    "structured_outputs_v3_simple_agent": 32
+  }
+}

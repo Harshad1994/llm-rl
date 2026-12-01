@@ -1,0 +1,24 @@
+# =============================================================================
+# lightning35_1n8g with 32k tokens per sequence (prompt + response), one
+# 8x H200 node.
+#
+# Why: at 16k (the 1n8g default) math_with_judge and code_gen rollouts run out
+# of tokens mid-reasoning and score 0 -- in job 9046, 100% of math and 88-100%
+# of code_gen rollouts hit the cap -- so those environments give no training
+# signal. The recipe runs 73,728 on 32 nodes.
+#
+# Memory: at 16k with CP=1 the GPUs peaked at 125-131 GiB of 140, so this
+# splits every sequence over two GPUs (context parallel 2): per-GPU activations
+# and logits stay at the 16k level. Dense weights go from TP2 x DP4 to
+# TP2 x CP2 x DP2 (a little more optimizer state per GPU); experts stay EP8.
+# make_sequence_length_divisible_by follows from the base (2 * TP * CP = 8).
+#
+#   DATA_TAG=small CONFIG_FILE=configs/rl/lightning35_1n8g_32k.yaml \
+#   RUN_NAME=lightning35-grpo-small-32k bash scripts/04_train.sh
+# =============================================================================
+defaults: lightning35_1n8g.yaml
+
+policy:
+  max_total_sequence_length: 32768      # vLLM max_model_len / max_new_tokens follow
+  megatron_cfg:
+    context_parallel_size: 2
