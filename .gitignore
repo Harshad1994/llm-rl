@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Credentials: NGC key (container pulls) and W&B key (read inside the job)
+.ngc_creds
+.wandb_creds
+*_creds
+.env
+.env.*
+.netrc
+
+# Slurm / job output
+*.out
+*.err
+*.log
+logs/
+
+# ray.sub attach helpers if a job is ever submitted from the repo root
+*-attach.sh
+*-logs/
+
+# Training artifacts belong under WORK_ROOT, never in the repo
+*.sqsh
+*.sif
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+runs/
+results/
+wandb/
+nemo_experiments/
+
+# Editors / tooling / OS
+.vscode/
+.idea/
+.cursor/
+.claude/
+*.swp
+*~
+.DS_Store
