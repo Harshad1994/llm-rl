@@ -283,6 +283,7 @@ does for the 86-node reference run; then list the agents' needs under `"allow_ne
   ```
   With the 1-node config, `logs/exp_NNN/train_data_step*.jsonl` also holds every rollout (environment,
   reward, real length in `input_lengths`, `token_ids` padded to the max length; the text field is empty).
+  Which metrics to watch and what healthy values look like: [docs/rl_metrics.md](docs/rl_metrics.md).
 - **Interactive.** `INTERACTIVE=1 bash scripts/04_train.sh` starts the Ray cluster with no driver;
   `bash $RUN_DIR/<jobid>-attach.sh` opens a shell in the head container, where
   `bash $RUN_DIR/driver_command.sh` starts training by hand.
@@ -437,6 +438,8 @@ tools/
   prepare_rl_data.py                 blend stats; subset build; agent -> Gym config map
   tb_scalars.py                      run metrics (overall, per environment) from TensorBoard logs
   rollout_stats.py                   per-environment reward / cut-off rate / length from rollout dumps
+docs/
+  rl_metrics.md                      which metrics say a run is learning, stable and fast
 ```
 
 ## References

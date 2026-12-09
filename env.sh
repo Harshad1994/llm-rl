@@ -36,12 +36,12 @@ SLURM_PARTITION="${SLURM_PARTITION:-${SLURM_REQ}}"
 SLURM_ACCOUNT="${SLURM_ACCOUNT:-${SLURM_REQ}}"
 SLURM_QOS="${SLURM_QOS:-qos-${SLURM_REQ}}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
-NNODES="${NNODES:-1}"
+NNODES="${NNODES:-2}"
 # Pin jobs to specific nodes (Slurm --nodelist): one node, a comma list or a
 # range, e.g. exp-blr-dgxh200-03 or exp-blr-dgxh200-[02-03]. Empty = any node
 # of the partition. Used by 04_train.sh (sbatch) and run_on_node.sh (srun);
 # list at most NNODES nodes (fewer is fine: Slurm adds the rest).
-NODELIST="${NODELIST:-exp-blr-dgxh200-03}"
+NODELIST="${NODELIST:-}"
 WALLTIME="${WALLTIME:-04:00:00}"
 
 # ---------------------------------------------------------------------------
