@@ -18,6 +18,10 @@
 #   INTERACTIVE=1   bring the Ray cluster up with no driver and keep it alive;
 #                   attach with the <jobid>-attach.sh that appears in RUN_DIR
 #   IGNORE_BUSY_GPUS=1   skip the "GPU memory in use outside Slurm" check
+#   AIRGAP=1        the cluster has no internet (usually set in env.local.sh):
+#                   the job runs offline; see env.sh and README "Air-gapped clusters"
+#   AIRGAP_REHEARSAL=1   with AIRGAP=1 on a *connected* cluster: the job's
+#                   containers get no DNS, so the run shows whether it needs the internet
 #
 # Layout of a run (RUN_DIR = $RL_ROOT/runs/$RUN_NAME):
 #   run_info.json          what the run was started from (refuses a mismatch on resume)
@@ -38,15 +42,19 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 [[ -f "${RL_DATA_DIR}/manifest.json" ]] || die "${RL_DATA_DIR}/manifest.json missing (DATA_TAG=${DATA_TAG} bash scripts/run_on_node.sh scripts/03_prepare_data.sh)"
 [[ -f "${CONFIG_FILE}" ]] || die "${CONFIG_FILE} not found"
 if [[ "${CONTAINER_SQSH}" != "${NEMO_RL_BAKED_SQSH}" ]]; then
+  [[ "${AIRGAP}" != "1" ]] || die "AIRGAP=1 needs the image with baked Gym venvs (${NEMO_RL_BAKED_SQSH}); ${CONTAINER_SQSH} would build them from PyPI at job start"
   echo "[04] NOTE: using ${CONTAINER_SQSH} without baked Gym venvs; each job builds them at startup (needs PyPI, adds minutes)."
 fi
 
 # --- Data: paths and the Gym environments the data needs ------------------------
-# Hydra list syntax: [a,b,c]. Paths in the manifest are absolute.
+# Hydra list syntax: [a,b,c]. The data files sit next to the manifest; the
+# absolute paths recorded in it are those of the machine that built it, which
+# differ once the data is copied to another cluster (another WORK_ROOT).
 mapfile -t _m < <(python3 -I - "${RL_DATA_DIR}/manifest.json" <<'PY'
-import json, sys
+import json, os, sys
 m = json.load(open(sys.argv[1]))
-print(m["train"]); print(m["validation"])
+d = os.path.dirname(os.path.abspath(sys.argv[1]))
+print(os.path.join(d, os.path.basename(m["train"]))); print(os.path.join(d, os.path.basename(m["validation"])))
 print("[" + ",".join(m["gym_config_paths"]) + "]")
 print(m["rows"]["train"]); print(m["rows"]["validation"])
 PY
@@ -84,8 +92,18 @@ PY
 # never lands in the job environment, the driver script or a log.
 WANDB_ENABLED=False
 WANDB_KEY_LINE=":"
+WANDB_NOTE=""
 if [[ -n "${WANDB_PROJECT}" ]]; then
-  if [[ -s "${WANDB_CREDS_FILE}" ]]; then
+  if [[ "${AIRGAP}" == "1" ]]; then
+    # No W&B server is reachable. Offline mode needs no key: the run is written
+    # under logs/exp_NNN/wandb/ for a later `wandb sync` from a connected machine.
+    if [[ "${WANDB_MODE:-}" == "offline" ]]; then
+      WANDB_ENABLED=True; WANDB_NOTE=" (offline: logged locally, no key)"
+      export WANDB_MODE
+    else
+      WANDB_NOTE=" (AIRGAP=1; WANDB_MODE=offline logs it locally)"
+    fi
+  elif [[ -s "${WANDB_CREDS_FILE}" ]]; then
     WANDB_ENABLED=True
     WANDB_KEY_LINE="export WANDB_API_KEY=\"\$(head -n1 '${WANDB_CREDS_FILE}' | tr -d '[:space:]')\""
   else
@@ -119,6 +137,21 @@ export TORCHINDUCTOR_CACHE_DIR="${NODE_CACHE_DIR}/inductor"
 export TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
 export HF_HUB_DISABLE_TELEMETRY=1 VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1 RAY_USAGE_STATS_ENABLED=0
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
+# Inter-node HCAs (env.sh); empty lets NCCL choose.
+if [[ -n "${NCCL_IB_HCA:-}" ]]; then export NCCL_IB_HCA; else unset NCCL_IB_HCA; fi
+# Gym's instruction_following verifier needs nltk's punkt_tab. The image ships
+# it in /root/nltk_data, which nltk does not search for a non-root user (pyxis
+# runs as you, with an empty $HOME): without this every job downloads it again,
+# and an offline job cannot.
+export NLTK_DATA="${NLTK_DATA:-/root/nltk_data}"
+if [[ "${AIRGAP}" == "1" ]]; then
+  # Nothing in the job may try the network: a local miss then fails at once
+  # with a clear error instead of waiting out connection timeouts.
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 UV_OFFLINE=1
+fi
+# AIRGAP_REHEARSAL=1 (on a connected cluster): rl_job.sbatch takes DNS away
+# from the job's containers, so any internet access fails as it would offline.
+export AIRGAP_REHEARSAL="${AIRGAP_REHEARSAL:-0}"
 [[ "${DRY_RUN:-0}" == "1" ]] || mkdir -p "${HF_HOME}" "${NRL_MEGATRON_CHECKPOINT_DIR}"
 
 # Before Ray starts, on every node: apply NeMo-RL's vLLM patches once (the
@@ -133,6 +166,14 @@ fi
 
 # --- Driver command (runs on the head node, inside the container) -------------------
 q() { printf '%q ' "$@"; }
+GYM_ARGS=()
+if [[ "${CONTAINER_SQSH}" == "${NEMO_RL_BAKED_SQSH}" ]]; then
+  # Start the Gym servers from the baked venvs as they are. By default Gym
+  # re-runs `uv venv` + `uv pip install` in every venv at every start, which
+  # resolves against PyPI: slow online, a failure offline. A venv that is not
+  # baked is still built.
+  GYM_ARGS+=("++env.nemo_gym.skip_venv_if_present=true")
+fi
 TRAIN_ARGS=(
   --config "${CONFIG_FILE}"
   "policy.model_name=${POLICY_MODEL_DIR}"
@@ -148,6 +189,7 @@ TRAIN_ARGS=(
   "logger.wandb.project=${WANDB_PROJECT:-lightning35-rl}"
   "++logger.wandb.entity=${WANDB_ENTITY}"
   "logger.wandb.name=${RUN_NAME}"
+  "${GYM_ARGS[@]}"
   "$@"
 )
 COMMAND="set -euo pipefail
@@ -162,8 +204,8 @@ if [[ "${INTERACTIVE:-0}" == "1" ]]; then
 fi
 export COMMAND
 
-SBATCH_ARGS=(
-  --partition="${SLURM_PARTITION}" --account="${SLURM_ACCOUNT}" --qos="${SLURM_QOS}"
+mapfile -t SBATCH_ARGS < <(slurm_site_args)
+SBATCH_ARGS+=(
   --nodes="${NNODES}" --exclusive --gres="gpu:${GPUS_PER_NODE}"
   --time="${WALLTIME}" --job-name="rl-${RUN_NAME}"
   --dependency=singleton
@@ -188,8 +230,9 @@ cat <<INFO
  data        : ${RL_DATA_DIR}  (train ${N_TRAIN}, validation ${N_VAL})
  gym envs    : ${GYM_CONFIG_PATHS}
  image       : ${CONTAINER_SQSH}
- nodes       : ${NNODES} x ${GPUS_PER_NODE} GPU  (${SLURM_PARTITION}, ${WALLTIME}${NODELIST:+, on ${NODELIST}})
- wandb       : ${WANDB_ENABLED} ${WANDB_ENABLED:+(${WANDB_ENTITY}/${WANDB_PROJECT})}
+ nodes       : ${NNODES} x ${GPUS_PER_NODE} GPU  (${SLURM_PARTITION:-default partition}, ${WALLTIME}${NODELIST:+, on ${NODELIST}})
+ air-gapped  : $([[ "${AIRGAP}" == "1" ]] && echo "yes (HF, uv, W&B offline)" || echo no)$([[ "${AIRGAP_REHEARSAL}" == "1" ]] && echo ", rehearsal: no DNS in containers")
+ wandb       : ${WANDB_ENABLED} ${WANDB_ENABLED:+(${WANDB_ENTITY}/${WANDB_PROJECT})}${WANDB_NOTE}
  overrides   : ${*:-<none>}
 ==============================================================
 INFO

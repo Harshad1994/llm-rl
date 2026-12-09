@@ -32,7 +32,11 @@ RAW_JSONL="${RL_RAW_DIR}/rlvr.jsonl"
 # --- 1. Download ------------------------------------------------------------
 if [[ -f "${RAW_JSONL}" && "${FORCE:-0}" != "1" ]]; then
   echo "[02] ${RAW_JSONL} present ($(hsize "${RAW_JSONL}")), skipping download"
+elif [[ -f "${RL_FILLED_JSONL}" && "${FORCE:-0}" != "1" ]]; then
+  # Only the filled blend is needed (e.g. copied to an air-gapped cluster).
+  echo "[02] ${RL_FILLED_JSONL} present, raw blend not needed: skipping download"
 else
+  require_online "downloads ${RL_BLEND_HF_ID} from Hugging Face"
   mkdir -p "${RL_RAW_DIR}"
   step "download ${RL_BLEND_HF_ID}" "${HF_BIN}" download "${RL_BLEND_HF_ID}" \
     --repo-type dataset --local-dir "${RL_RAW_DIR}"
@@ -42,6 +46,7 @@ fi
 if [[ -f "${RL_FILLED_JSONL}" && "${FORCE:-0}" != "1" ]]; then
   echo "[02] ${RL_FILLED_JSONL} present, skipping placeholder fill"
 else
+  require_online "fill_placeholders.py pulls DAPO-Math-17k / Skywork-OR1 from Hugging Face"
   out_dir="$(dirname "${RL_FILLED_JSONL}")"
   tmp_dir="${out_dir}.partial"
   rm -rf "${tmp_dir}"; mkdir -p "${tmp_dir}"

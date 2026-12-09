@@ -13,6 +13,8 @@ venv/
 .env
 .env.*
 .netrc
+# Site overrides (paths, Slurm, AIRGAP) of the cluster this checkout runs on
+env.local.sh
 
 # Slurm / job output
 *.out

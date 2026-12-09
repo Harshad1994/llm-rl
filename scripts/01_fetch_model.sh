@@ -17,19 +17,25 @@ source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 source "${PROJECT_ROOT}/scripts/common.sh"
 require_compute_node
 
-HF_BIN="${HF_BIN:-$(command -v hf || echo "${HOME}/.local/bin/hf")}"
-[[ -x "${HF_BIN}" ]] || { echo "ERROR: hf CLI not found (pip install -U huggingface_hub, or set HF_BIN)" >&2; exit 1; }
+if [[ "${AIRGAP}" == "1" ]]; then
+  # Offline: the model was copied in (scripts/airgap_pack.sh); only check it.
+  [[ -f "${POLICY_MODEL_DIR}/config.json" ]] || require_online "downloads ${POLICY_HF_ID} from Hugging Face"
+  echo "[01] AIRGAP=1: not downloading; checking ${POLICY_MODEL_DIR}"
+else
+  HF_BIN="${HF_BIN:-$(command -v hf || echo "${HOME}/.local/bin/hf")}"
+  [[ -x "${HF_BIN}" ]] || { echo "ERROR: hf CLI not found (pip install -U huggingface_hub, or set HF_BIN)" >&2; exit 1; }
 
-# Keep the hub's own cache off the home filesystem.
-export HF_HOME="${HF_HOME:-${WORK_ROOT}/hf/cache}"
-export HF_HUB_DISABLE_TELEMETRY=1
+  # Keep the hub's own cache off the home filesystem.
+  export HF_HOME="${HF_HOME:-${WORK_ROOT}/hf/cache}"
+  export HF_HUB_DISABLE_TELEMETRY=1
 
-mkdir -p "${POLICY_MODEL_DIR}"
-echo "[01] ${POLICY_HF_ID} -> ${POLICY_MODEL_DIR}"
-step "download" "${HF_BIN}" download "${POLICY_HF_ID}" \
-  --repo-type model \
-  --local-dir "${POLICY_MODEL_DIR}" \
-  --max-workers "${HF_MAX_WORKERS:-16}"
+  mkdir -p "${POLICY_MODEL_DIR}"
+  echo "[01] ${POLICY_HF_ID} -> ${POLICY_MODEL_DIR}"
+  step "download" "${HF_BIN}" download "${POLICY_HF_ID}" \
+    --repo-type model \
+    --local-dir "${POLICY_MODEL_DIR}" \
+    --max-workers "${HF_MAX_WORKERS:-16}"
+fi
 
 # Sanity: every shard named in the index is present and non-empty.
 python3 -I - "${POLICY_MODEL_DIR}" <<'PY'

@@ -44,5 +44,24 @@ if [[ "${IGNORE_BUSY_GPUS:-0}" != "1" ]]; then
   fi
 fi
 
-# --- 4. Ray cluster + driver. ---------------------------------------------------
+# --- 4. Air-gap rehearsal (AIRGAP_REHEARSAL=1): every container of the job gets
+#        a resolv.conf with no usable name server and a hosts file holding only
+#        the allocated nodes. Cluster-internal traffic works as before; any
+#        attempt to reach an internet host fails, as on the air-gapped cluster. --
+if [[ "${AIRGAP_REHEARSAL:-0}" == "1" ]]; then
+  rehearsal_dir="${BASE_LOG_DIR}/${SLURM_JOB_ID}-airgap"
+  mkdir -p "${rehearsal_dir}"
+  printf '# AIRGAP_REHEARSAL: no name server\nnameserver 127.0.0.1\noptions timeout:1 attempts:1\n' \
+    > "${rehearsal_dir}/resolv.conf"
+  {
+    cat /etc/hosts
+    for n in $(scontrol show hostnames "${SLURM_JOB_NODELIST}"); do
+      getent hosts "${n}" | awk -v n="${n}" '{ print $1, $2, n; exit }'
+    done
+  } > "${rehearsal_dir}/hosts"
+  export MOUNTS="${MOUNTS},${rehearsal_dir}/resolv.conf:/etc/resolv.conf:ro,${rehearsal_dir}/hosts:/etc/hosts:ro"
+  echo "[job] air-gap rehearsal: containers resolve only $(scontrol show hostnames "${SLURM_JOB_NODELIST}" | paste -sd' ') (${rehearsal_dir})"
+fi
+
+# --- 5. Ray cluster + driver. ---------------------------------------------------
 exec bash "${PROJECT_ROOT}/scripts/ray.sub"

@@ -11,20 +11,25 @@ It follows the conventions of the SFT project (`~/llm-modeling/sft-custom-llm`):
 and knob, numbered scripts, `DATA_TAG` / `RUN_NAME` driving all derived paths, images as `.sqsh` on `/sadata`,
 nothing heavy on the login node.
 
+It also runs on an **air-gapped cluster** with the same scripts: only steps 0–2 download anything; they run once
+on a connected cluster, the results are copied over, and training runs fully offline there (`AIRGAP=1`). See
+[Air-gapped clusters](#air-gapped-clusters).
+
 ---
 
 ## What you end up with
 
-| Step | Script | Where | Time | Output |
-|---|---|---|---|---|
-| 0. Images | `scripts/00_build_containers.sh` | compute node, CPU | ~30–40 min once | `nemo-rl_v0.8.0.sqsh`, `nemo-gym_v0.7.0.sqsh` |
-| 0b. Gym venvs | `scripts/00b_bake_gym_venvs.sh` | compute node, CPU | ~20–30 min once | `nemo-rl_v0.8.0-gymvenvs.sqsh` (what training runs in) |
-| 1. Model | `scripts/01_fetch_model.sh` | compute node | ~10 min | HF model, 62 GB |
-| 2. Data | `scripts/02_fetch_data.sh` | compute node | ~5 min | Lightning RLVR blend, placeholders restored (3.7 GB) |
-| 3. Subset | `scripts/03_prepare_data.sh` | compute node, CPU | ~15 s | `rl/data/<DATA_TAG>/{train,validation}.jsonl`, `manifest.json` |
-| 4. Train | `scripts/04_train.sh` | **login node** (submits) | — | GRPO run on 1..N nodes via `ray.sub` |
-| 5. Gym check | `scripts/05_gym_check.sh` | compute node, CPU | minutes | each environment's own tests, in the `nemo-gym` image |
-| 6. Export | `scripts/06_export_hf.sh` | compute node | minutes | RL checkpoint → HF model |
+| Step | Script | Where | Internet | Time | Output |
+|---|---|---|---|---|---|
+| 0. Images | `scripts/00_build_containers.sh` | compute node, CPU | yes | ~30–40 min once | `nemo-rl_v0.8.0.sqsh`, `nemo-gym_v0.7.0.sqsh` |
+| 0b. Gym venvs | `scripts/00b_bake_gym_venvs.sh` | compute node, CPU | yes | ~20–30 min once | `nemo-rl_v0.8.0-gymvenvs.sqsh` (what training runs in) |
+| 1. Model | `scripts/01_fetch_model.sh` | compute node | yes | ~10 min | HF model, 62 GB |
+| 2. Data | `scripts/02_fetch_data.sh` | compute node | yes | ~5 min | Lightning RLVR blend, placeholders restored (3.7 GB) |
+| 3. Subset | `scripts/03_prepare_data.sh` | compute node, CPU | no | ~15 s | `rl/data/<DATA_TAG>/{train,validation}.jsonl`, `manifest.json` |
+| 4. Train | `scripts/04_train.sh` | **login node** (submits) | no | — | GRPO run on 1..N nodes via `ray.sub` |
+| 5. Gym check | `scripts/05_gym_check.sh` | compute node, CPU | yes | minutes | each environment's own tests, in the `nemo-gym` image |
+| 6. Export | `scripts/06_export_hf.sh` | compute node | no | minutes | RL checkpoint → HF model |
+| Air gap | `scripts/airgap_pack.sh`, `airgap_check.sh` | compute node, CPU | no | minutes | transfer bundle; its check on arrival ([Air-gapped clusters](#air-gapped-clusters)) |
 
 Every heavy step refuses to run on the login node and prints the command that runs it on a compute node:
 
@@ -243,7 +248,8 @@ DATA_TAG=small NNODES=2 bash scripts/04_train.sh grpo.num_prompts_per_step=64
 grows across nodes; vLLM gets more replicas. Scale `grpo.num_prompts_per_step` with the node count
 (`train_global_batch_size` follows). For long rollouts (the recipe's 73k tokens) switch to
 `lightning35_recipe_32n.yaml`'s parallelism (TP4, CP4, EP16). The node check, shared Megatron conversion and
-node-local compile caches are already multi-node safe.
+node-local compile caches are already multi-node safe. Between nodes NCCL uses the HCAs in `NCCL_IB_HCA`
+(`env.sh`: this cluster's eight 400G compute HCAs; empty lets NCCL pick, see Known issues).
 
 **Choosing nodes.** `NODELIST` (in `env.sh`, or inline) pins jobs to nodes with Slurm's `--nodelist`; empty
 means any node of the partition:
@@ -307,9 +313,98 @@ length. Your own SFT checkpoint is just another HF directory in `POLICY_MODEL_DI
 
 ---
 
+## Air-gapped clusters
+
+For a cluster with no internet (e.g. the RBI cluster). Only steps 0–2 (images, Gym venvs, model, blend) download
+anything: they run once on a connected cluster (this one), the results are copied over, and everything else runs
+there with the same scripts, on 1..N nodes. What the air-gapped cluster needs: Slurm with pyxis + enroot, a
+parallel filesystem seen by every node, node-local scratch, `python3` (the tools use only the standard library),
+an NVIDIA driver that runs the CUDA 13 image (tested with 580.178), and 8 GPUs per node with H200-class memory
+(141 GB) for the configs as they are.
+
+### 1. Connected side: prepare, rehearse, pack
+
+```bash
+# steps 0-3 as in the Quickstart: images, baked Gym venvs, model, blend, DATA_TAG subsets
+# rehearsal (optional, recommended after any change): a real run whose containers have no DNS
+AIRGAP=1 AIRGAP_REHEARSAL=1 NNODES=1 DATA_TAG=smoke CONFIG_FILE=configs/rl/lightning35_smoke.yaml \
+  RUN_NAME=airgap-rehearsal bash scripts/04_train.sh
+# the bundle: file list, checksums, code tarball (no files are copied)
+bash scripts/run_on_node.sh scripts/airgap_pack.sh
+```
+
+`airgap_pack.sh` writes `$RL_ROOT/airgap-bundle/`: `files.txt` (every path to move, relative to `WORK_ROOT`),
+`SHA256SUMS`, `SIZES`, `bundle_info.txt` and `code.tar.gz` (this repo without `.ngc_creds`, `.wandb_creds`,
+`env.local.sh` or git metadata; the script refuses to finish if any of them slipped in). It contains:
+
+| | Path under `WORK_ROOT` | Size |
+|---|---|---:|
+| training image with baked Gym venvs | `containers/nemo-rl_v0.8.0-gymvenvs.sqsh` | 84.5 GB |
+| policy model | `hf/models/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16/` | 65.9 GB |
+| filled RL blend (to build new subsets offline) | `hf/datasets/.../filled/rlvr.jsonl` | 3.9 GB |
+| built subsets | `rl/data/*/` | 0.2 GB |
+| the bundle files, code | `rl/airgap-bundle/` | < 1 MB |
+| **total** | 40 files | **~155 GB (144 GiB)** |
+
+Checksumming takes ~1 min on a compute node (16 parallel `sha256sum`). Another model or your own SFT export
+goes along with `EXTRA_PACK="hf/models/<dir>"`. Not included: the plain `nemo-rl`/`nemo-gym` images (only for
+re-baking and `05_gym_check.sh`, which need the internet anyway), caches, runs, checkpoints.
+
+### 2. Transfer
+
+Keep the paths relative to `WORK_ROOT`; the root itself may differ on the other side:
+
+```bash
+rsync -a --files-from=$RL_ROOT/airgap-bundle/files.txt $WORK_ROOT/ <dest WORK_ROOT>/     # mounted destination
+tar -C $WORK_ROOT -cf - -T $RL_ROOT/airgap-bundle/files.txt | split -b 500G - <media>/rl-bundle.tar.   # media
+cat rl-bundle.tar.* | tar -C <WORK_ROOT> -xf -                                            # ...and back
+```
+
+Do not copy the repository directory itself: it holds the NGC and W&B keys. `code.tar.gz` is the clean copy.
+
+### 3. Air-gapped side: unpack, configure, check, train
+
+```bash
+tar -xzf <WORK_ROOT>/rl/airgap-bundle/code.tar.gz -C <code dir> && cd <code dir>/llm-rl
+cp env.local.example.sh env.local.sh      # AIRGAP=1, WORK_ROOT, SCRATCH_ROOT, Slurm partition/account/QoS, nodes
+bash scripts/run_on_node.sh scripts/airgap_check.sh          # checksums, env.sh -> files, partition, pyxis, scratch
+GPUS=8 QUICK=1 bash scripts/run_on_node.sh scripts/airgap_check.sh   # + GPUs and driver (sizes only)
+DATA_TAG=small CONFIG_FILE=configs/rl/lightning35_1n8g_32k.yaml NNODES=2 bash scripts/04_train.sh grpo.num_prompts_per_step=64
+```
+
+`env.local.sh` (git-ignored, read by `env.sh` before its defaults) holds everything site-specific, so the
+scripts and configs stay as they are. Partition, account and QoS can be set to `""` to leave the flag off;
+`SLURM_EXTRA_ARGS` adds anything else the site needs (`--reservation=...`). `NCCL_IB_HCA` names the HCAs NCCL
+uses between nodes: the template leaves it empty (NCCL picks); list the compute HCAs if the nodes differ in
+active ports. Other `NCCL_*` settings exported there reach every container. New subsets are built there as
+usual (`03_prepare_data.sh` reads the copied blend). The first job on each node unpacks the image (~2 min) and
+the first job overall converts the model to Megatron format once (`rl/cache/megatron`).
+
+### What `AIRGAP=1` changes
+
+| A job would otherwise reach | Handled by |
+|---|---|
+| **PyPI**: Gym re-runs `uv venv` + `uv pip install` in every server venv at each start, baked or not | `++env.nemo_gym.skip_venv_if_present=true` with the baked image (also on connected runs: faster start); `UV_OFFLINE=1`; `AIRGAP=1` refuses an image without baked venvs |
+| **nltk.org**: `instruction_following` downloads `punkt_tab` at each start — the image's copy in `/root/nltk_data` is not on nltk's path for the non-root pyxis user, whose `$HOME` is empty | `NLTK_DATA=/root/nltk_data` (also on connected runs) |
+| **Hugging Face hub**: lookups around the local model and tokenizer | `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE`, `HF_DATASETS_OFFLINE` |
+| **W&B** | off; `WANDB_MODE=offline` logs the run under `logs/exp_NNN/wandb/` for a later `wandb sync`. TensorBoard and `tools/tb_scalars.py` work as always |
+| FlashInfer kernel downloads | none needed: the image ships `flashinfer-cubin` and `flashinfer-jit-cache` |
+| Download steps 00, 00b, 01, 02, 05 | refuse with what to do instead (01 only checks the copied model) |
+
+Environments whose venvs are not in the image cannot be added offline: bake them on the connected side and move
+the image again. `GYM_BAKE=all FORCE=1 bash scripts/run_on_node.sh scripts/00b_bake_gym_venvs.sh` also bakes
+the judge- and sandbox-based environments (their judge models must then be served on the air-gapped cluster too).
+`AIRGAP_REHEARSAL=1` is how to prove a change still needs nothing from outside: `rl_job.sbatch` mounts a
+`resolv.conf` with no usable name server and a `hosts` file with only the allocated nodes into every container,
+so cluster traffic works and any internet lookup fails. Both rehearsals (1 node, and 2 nodes run from the
+bundle exactly as above) passed: see [Status](#status).
+
+---
+
 ## Known issues (all handled here)
 
-Found while bringing this up on req-709; listed because the symptoms point nowhere near the cause.
+Found while bringing this up on req-709 and req-733 (multi-node, air-gap rehearsals); listed because the
+symptoms point nowhere near the cause.
 
 | Symptom | Cause | Where it is handled |
 |---|---|---|
@@ -318,6 +413,9 @@ Found while bringing this up on req-709; listed because the symptoms point nowhe
 | vLLM: `Failed to load module 'nano_v3_reasoning_parser' … No such file` | the plugin path in NeMo-RL's configs is relative and resolved against the Ray worker's cwd, which under `ray.sub` is the submit dir (the run dir), not `/opt/nemo-rl` | absolute path in `lightning35_1n8g.yaml` |
 | `ValueError: Expected one _ng_task_index per prompt group` after the first rollouts | the public blend's rows still carry `_ng_task_index`/`_ng_rollout_index` from NVIDIA's profiling; Gym reserves both and synchronous GRPO groups by them (the upstream run is async, whose collector overwrites them) | `prepare_rl_data.py` drops them |
 | Every job builds Gym venvs for minutes | the release image ships none | `00b_bake_gym_venvs.sh` |
+| Gym servers still run `uv venv` + `uv pip install` (a PyPI resolve) in the baked venvs at every start; offline this fails | Gym's `skip_venv_if_present` defaults to false | `04_train.sh` sets `++env.nemo_gym.skip_venv_if_present=true` with the baked image |
+| First 2-node job dies at Megatron init: `ncclSystemError … Detected mixed local CollNet device counts across ranks (min 9, max 10)` | NCCL takes every active IB port; next to the eight 400G compute HCAs each node has 200G storage ports, and one of those (`mlx5_7`) is down on one node, so the nodes disagree | `NCCL_IB_HCA` in `env.sh` = the eight compute HCAs (`=mlx5_0,3,4,5,6,9,10,11`) |
+| `instruction_following` silently downloads nltk `punkt_tab` at every start; offline it cannot | the image has it in `/root/nltk_data`, but pyxis runs as you with an empty `$HOME`, and nltk only searches `/root/nltk_data` for root | `04_train.sh` exports `NLTK_DATA=/root/nltk_data` |
 | `[ERROR] 'loss' is part of …OutputWithPast.__init__'s signature, but not documented` (many) at worker start | transformers docstring checks in the Megatron worker venv | harmless, ignore |
 | `Error in GPU monitoring collection loop` / `Error during policy shutdown: sys.meta_path is None` at the very end | interpreter shutdown ordering | harmless, the job exits 0 |
 
@@ -404,7 +502,25 @@ by req-733, 2 nodes, which `env.sh` now uses):
   Checkpoint `step_6` (368 GB) is in `rl/runs/lightning35-grpo-small-32k`; resubmitting the command
   without `grpo.max_num_steps`/`val_*` continues it.
 
-Not run yet: multi-node, `05_gym_check.sh`, `06_export_hf.sh`.
+- **Air-gap rehearsals (2026-12-09)**: smoke runs whose containers had no DNS (`AIRGAP_REHEARSAL=1`) and
+  empty HF / Megatron caches, so every internet access and every one-off conversion had to work offline:
+
+  | | 1 node (job 9575) | 2 nodes, from the bundle (job 9584) |
+  |---|---|---|
+  | set-up | this repo, `AIRGAP=1 WANDB_MODE=offline` | as on the air-gapped cluster: bundle under another `WORK_ROOT` (hardlinked), `code.tar.gz` unpacked, `env.local.sh`, a clean shell |
+  | result | 3/3 steps, validation, checkpoint, exit 0 in 20 min | 3/3 steps, validation, checkpoint, exit 0 in 15 min |
+  | validation (20 prompts) | 0.40 | 0.45 |
+  | step time | 306 / 160 / 270 s | 294 / 88 / 157 s |
+  | network attempts in any log | none | none |
+
+  Every environment scored (instruction_following 0.75–1.0 with `punkt_tab` from the image), the Gym servers
+  started from the baked venvs without touching uv, the HF → Megatron conversion ran offline, and W&B offline
+  mode wrote its run under `logs/exp_001/wandb/`. On the copy, `airgap_check.sh` verified 40 files / 144 GiB
+  in 58 s; 00, 00b, 02 (download part) and 05 refused; `03_prepare_data.sh` rebuilt `smoke` byte for byte.
+  The first 2-node attempt (job 9579) is where the NCCL HCA mismatch in Known issues showed up; with
+  `NCCL_IB_HCA` set, the 2-node smoke also counts as the first multi-node run.
+
+Not run yet: a multi-node run beyond the 2-node smoke, `05_gym_check.sh`, `06_export_hf.sh`.
 
 ---
 
@@ -412,6 +528,7 @@ Not run yet: multi-node, `05_gym_check.sh`, `06_export_hf.sh`.
 
 ```
 env.sh                               every path and knob
+env.local.example.sh                 template for env.local.sh: one cluster's overrides (air-gapped: AIRGAP=1, paths, Slurm)
 configs/
   rl/base/grpo_nanov3.nemo-rl-v0.8.0.yaml   NeMo-RL v0.8.0's Nano3 GRPO+Gym config (vendored)
   rl/lightning35_1n8g.yaml           the recipe on one 8xH200 node, 16k tokens (default)
@@ -434,6 +551,8 @@ scripts/
   05_gym_check.sh                    Gym environments' own tests in the nemo-gym image
   06_export_hf.sh                    RL checkpoint -> HF
   watch.sh                           follow a training job
+  airgap_pack.sh                     connected side: file list, checksums, code tarball for the air-gapped cluster
+  airgap_check.sh                    air-gapped side: bundle intact, env.sh resolves, Slurm/pyxis/enroot/scratch/GPUs
 tools/
   prepare_rl_data.py                 blend stats; subset build; agent -> Gym config map
   tb_scalars.py                      run metrics (overall, per environment) from TensorBoard logs

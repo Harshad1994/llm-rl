@@ -35,7 +35,7 @@ export ENROOT_MAX_CONNECTIONS="${ENROOT_MAX_CONNECTIONS:-16}"
 # connection, so those layers time out and restart from zero forever. Allow 2 h.
 export ENROOT_TRANSFER_TIMEOUT="${ENROOT_TRANSFER_TIMEOUT_OVERRIDE:-7200}"
 mkdir -p "${ENROOT_CACHE_PATH}"
-setup_enroot_creds
+[[ "${AIRGAP}" == "1" ]] || setup_enroot_creds
 
 # import <nvcr.io/org/name:tag> <destination .sqsh>
 import_image() {
@@ -44,6 +44,7 @@ import_image() {
     echo "[00] ${dest} already exists ($(hsize "${dest}")). Delete it to re-pull."
     return 0
   fi
+  require_online "pulls ${image} from nvcr.io"
   # Enroot writes the registry separator as '#'.
   local uri="docker://${image/\//#}"
   local local_sqsh="${SCRATCH_ROOT}/images/$(basename "${dest}")"

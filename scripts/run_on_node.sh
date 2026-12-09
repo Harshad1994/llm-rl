@@ -18,6 +18,7 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
+source "${PROJECT_ROOT}/scripts/common.sh"
 
 [[ $# -ge 1 ]] || { sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 1; }
 SCRIPT="$1"; shift
@@ -30,8 +31,8 @@ MEM="${MEM:-128G}"
 TIME="${TIME:-04:00:00}"
 NAME="rl-$(basename "${SCRIPT}" | sed 's/\.[a-z]*$//')"
 
-args=(-p "${SLURM_PARTITION}" -A "${SLURM_ACCOUNT}" -q "${SLURM_QOS}"
-      -N1 -n1 -c "${CPUS}" --mem="${MEM}" --time="${TIME}" --job-name="${NAME}")
+mapfile -t args < <(slurm_site_args)
+args+=(-N1 -n1 -c "${CPUS}" --mem="${MEM}" --time="${TIME}" --job-name="${NAME}")
 if (( GPUS > 0 )); then args+=(--gres="gpu:${GPUS}"); fi
 if [[ -n "${NODELIST:-}" ]]; then
   # One-node steps: if NODELIST names several nodes (for multi-node training),

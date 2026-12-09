@@ -17,6 +17,23 @@
 # --- Where the code lives (this repo). Small files, fine on any filesystem. --
 PROJECT_ROOT="${PROJECT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
+# --- Site overrides. A cluster that differs from this one (the air-gapped
+#     cluster: other paths, partition, no internet) keeps its values in
+#     env.local.sh next to this file (git-ignored; template:
+#     env.local.example.sh). It is read first, so it sets the defaults below,
+#     and inline overrides (VAR=... bash scripts/...) still win as long as it
+#     uses the VAR="${VAR:-value}" form. ---------------------------------------
+ENV_LOCAL="${ENV_LOCAL:-${PROJECT_ROOT}/env.local.sh}"
+# shellcheck source=/dev/null
+[[ -f "${ENV_LOCAL}" ]] && source "${ENV_LOCAL}"
+
+# --- Air-gapped mode. AIRGAP=1 on a cluster with no internet: training runs
+#     fully offline (HF hub, uv/PyPI, W&B, nltk all told not to connect), and
+#     the steps that download (00, 00b, 01, 02, 05) refuse instead of hanging
+#     on timeouts. Everything they produce is prepared on a connected cluster
+#     and copied over (scripts/airgap_pack.sh; README "Air-gapped clusters"). --
+AIRGAP="${AIRGAP:-0}"
+
 # --- Where everything persistent lives. Must be the parallel filesystem so
 #     that every node of a multi-node job sees the same bytes. Shared with the
 #     SFT project: containers/ and hf/ are common, RL outputs go under rl/. ----
@@ -31,10 +48,14 @@ SCRATCH_ROOT="${SCRATCH_ROOT:-/raid/${USER:-$(id -un)}}"
 # QoS qos-req-NNN; when a new one is issued, change SLURM_REQ (or export it).
 # req-709 (1 node, exp-blr-dgxh200-02) ran the 2026-11 tests; req-733 has
 # 2 nodes (exp-blr-dgxh200-[02-03]). `sacctmgr show assoc user=$USER` lists yours.
+# Partition, account and QoS may be set empty (SLURM_QOS="") on a cluster that
+# does not use them: the flag is then left off. SLURM_EXTRA_ARGS adds anything
+# else sbatch/srun need there (e.g. "--reservation=rl --constraint=h200").
 SLURM_REQ="${SLURM_REQ:-req-733}"
-SLURM_PARTITION="${SLURM_PARTITION:-${SLURM_REQ}}"
-SLURM_ACCOUNT="${SLURM_ACCOUNT:-${SLURM_REQ}}"
-SLURM_QOS="${SLURM_QOS:-qos-${SLURM_REQ}}"
+SLURM_PARTITION="${SLURM_PARTITION-${SLURM_REQ}}"
+SLURM_ACCOUNT="${SLURM_ACCOUNT-${SLURM_REQ}}"
+SLURM_QOS="${SLURM_QOS-qos-${SLURM_REQ}}"
+SLURM_EXTRA_ARGS="${SLURM_EXTRA_ARGS:-}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 NNODES="${NNODES:-2}"
 # Pin jobs to specific nodes (Slurm --nodelist): one node, a comma list or a
@@ -43,6 +64,13 @@ NNODES="${NNODES:-2}"
 # list at most NNODES nodes (fewer is fine: Slurm adds the rest).
 NODELIST="${NODELIST:-}"
 WALLTIME="${WALLTIME:-04:00:00}"
+# InfiniBand HCAs NCCL may use between nodes (NCCL syntax; '=' = exact names).
+# Here (DGX H200): the eight 400G compute HCAs. Left to itself NCCL also takes
+# the 200G storage ports, and mlx5_7 is down on one node, so the nodes disagree
+# and NCCL stops with "Detected mixed local CollNet device counts across ranks".
+# Empty = NCCL picks. Another cluster sets its own in env.local.sh
+# (`ls /sys/class/infiniband`, port state/rate under ports/1/).
+NCCL_IB_HCA="${NCCL_IB_HCA-=mlx5_0,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_9,mlx5_10,mlx5_11}"
 
 # ---------------------------------------------------------------------------
 # The two names everything else hangs off.
@@ -131,6 +159,8 @@ RL_CACHE_DIR="${RL_CACHE_DIR:-${RL_ROOT}/cache}"
 # Weights & Biases: off unless WANDB_PROJECT is non-empty. The key is read from
 # WANDB_CREDS_FILE (bare key, chmod 600, git-ignored) inside the container at
 # run time; it never goes on a command line, into a script file or a log.
+# With AIRGAP=1 W&B is off unless WANDB_MODE=offline: the run is then logged
+# under its log dir without a key, for `wandb sync` from a connected machine.
 WANDB_PROJECT="${WANDB_PROJECT-lightning35-rl}"
 WANDB_ENTITY="${WANDB_ENTITY:-harshadkunjir-nvidia}"
 WANDB_CREDS_FILE="${WANDB_CREDS_FILE:-${PROJECT_ROOT}/.wandb_creds}"
@@ -145,8 +175,8 @@ ENROOT_TEMP_PATH="${ENROOT_TEMP_PATH:-${SCRATCH_ROOT}/enroot-tmp}"
 _ENV_SH_DATA_TAG="${DATA_TAG}"
 _ENV_SH_RUN_NAME="${RUN_NAME}"
 
-export PROJECT_ROOT WORK_ROOT RL_ROOT SCRATCH_ROOT
-export SLURM_PARTITION SLURM_ACCOUNT SLURM_QOS GPUS_PER_NODE NNODES WALLTIME
+export PROJECT_ROOT WORK_ROOT RL_ROOT SCRATCH_ROOT AIRGAP
+export SLURM_PARTITION SLURM_ACCOUNT SLURM_QOS SLURM_EXTRA_ARGS GPUS_PER_NODE NNODES WALLTIME
 export DATA_TAG RUN_NAME
 export NEMO_RL_VERSION NEMO_GYM_VERSION NEMO_RL_IMAGE NEMO_GYM_IMAGE CONTAINER_DIR
 export NEMO_RL_SQSH NEMO_GYM_SQSH NEMO_RL_BAKED_SQSH CONTAINER_SQSH ENROOT_NAME

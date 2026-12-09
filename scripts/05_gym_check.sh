@@ -16,6 +16,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 source "${PROJECT_ROOT}/scripts/common.sh"
 source "${PROJECT_ROOT}/scripts/container.sh"
 require_compute_node
+require_online "each environment's test venv is built from PyPI"
 
 if [[ -z "${SERVERS:-}" ]]; then
   [[ -f "${RL_DATA_DIR}/manifest.json" ]] || { echo "ERROR: ${RL_DATA_DIR}/manifest.json missing" >&2; exit 1; }

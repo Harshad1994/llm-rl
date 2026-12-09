@@ -3,6 +3,7 @@
 # nemo-rl image + prebuilt NeMo Gym server venvs -> NEMO_RL_BAKED_SQSH.
 #
 #   bash scripts/run_on_node.sh scripts/00b_bake_gym_venvs.sh
+#   GYM_BAKE=all FORCE=1 bash scripts/run_on_node.sh scripts/00b_bake_gym_venvs.sh   # + judge/sandbox envs
 #
 # Every Gym environment (code_gen, mcqa, ...) runs in its own uv venv. The
 # release image ships none of them (its NEMO_GYM_PREFETCH_CONFIGS build arg
@@ -23,24 +24,30 @@ source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 source "${PROJECT_ROOT}/scripts/common.sh"
 require_compute_node
 
-[[ -f "${NEMO_RL_SQSH}" ]] || { echo "ERROR: ${NEMO_RL_SQSH} missing (scripts/00_build_containers.sh)" >&2; exit 1; }
 if [[ -f "${NEMO_RL_BAKED_SQSH}" && "${FORCE:-0}" != "1" ]]; then
   echo "[00b] ${NEMO_RL_BAKED_SQSH} exists ($(hsize "${NEMO_RL_BAKED_SQSH}")). FORCE=1 to rebuild."
   exit 0
 fi
+require_online "builds the Gym venvs from PyPI/GitHub"
+[[ -f "${NEMO_RL_SQSH}" ]] || { echo "ERROR: ${NEMO_RL_SQSH} missing (scripts/00_build_containers.sh)" >&2; exit 1; }
 
 WORK="${SCRATCH_ROOT}/gym-bake"
 mkdir -p "${WORK}" "${ENROOT_TEMP_PATH}"
 export TMPDIR="${ENROOT_TEMP_PATH}"
 
 # --- The config prefetch_venvs.py reads: env.nemo_gym.config_paths only. -------
-python3 -I - "${WORK}/prefetch_config.yaml" "${PROJECT_ROOT}/tools" <<'PY'
+# GYM_BAKE=local (default): every self-contained environment; GYM_BAKE=all: also
+# the judge/sandbox ones, so a cluster that cannot build venvs (AIRGAP) has them
+# ready once their judge models are served there.
+GYM_BAKE="${GYM_BAKE:-local}"
+[[ "${GYM_BAKE}" == local || "${GYM_BAKE}" == all ]] || { echo "ERROR: GYM_BAKE must be local or all" >&2; exit 1; }
+python3 -I - "${WORK}/prefetch_config.yaml" "${PROJECT_ROOT}/tools" "${GYM_BAKE}" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[2])
 from prepare_rl_data import AGENTS, POLICY_MODEL_CONFIG
 paths = [POLICY_MODEL_CONFIG]
 for a in AGENTS.values():
-    if not a["needs"] and a["config"] not in paths:
+    if (sys.argv[3] == "all" or not a["needs"]) and a["config"] not in paths:
         paths.append(a["config"])
 with open(sys.argv[1], "w") as f:
     f.write("env:\n  nemo_gym:\n    config_paths:\n")
@@ -94,6 +101,7 @@ rm -f "${LOCAL_SQSH}"
 {
   echo "base=${NEMO_RL_SQSH}"
   echo "baked=$(date -Is)"
+  echo "gym_bake=${GYM_BAKE}"
   echo "gym_configs=$(grep -c '^      - ' "${WORK}/prefetch_config.yaml")"
 } > "${NEMO_RL_BAKED_SQSH}.info"
 echo "[00b] done: ${NEMO_RL_BAKED_SQSH} ($(hsize "${NEMO_RL_BAKED_SQSH}"))"
