@@ -212,24 +212,26 @@ containers on all allocated nodes and runs the GRPO driver
 1. `base/grpo_nanov3.nemo-rl-v0.8.0.yaml` — NeMo-RL v0.8.0's Nano3 GRPO + Gym config, vendored unchanged. The
    Nemotron Lightning recipe is derived from it (same structure, same environment list).
 2. `lightning35_1n8g.yaml` — the Lightning recipe's values on one 8×H200 node (the default `CONFIG_FILE`).
-3. `lightning35_smoke.yaml` — 3 steps, 8×8 rollouts, 8k tokens, weights-only save.
-4. `lightning35_recipe_32n.yaml` — the recipe at its published scale (32 nodes).
-5. Launcher overrides (model, data, Gym environments, output dirs, `NNODES`, W&B), then yours.
+3. `lightning35_1n8g_32k.yaml` — the same at 32k tokens with context parallel 2: the recommended
+   single-node config (math and code rollouts mostly do not fit in 16k; see Status).
+4. `lightning35_smoke.yaml` — 3 steps, 8×8 rollouts, 8k tokens, weights-only save.
+5. `lightning35_recipe_32n.yaml` — the recipe at its published scale (32 nodes).
+6. Launcher overrides (model, data, Gym environments, output dirs, `NNODES`, W&B), then yours.
 
 What stays the recipe's and what is resized for one node:
 
-| | Recipe (32 × 8 GPU) | `lightning35_1n8g` (1 × 8 H200) |
-|---|---|---|
-| Algorithm | GRPO, sync, leave-one-out baseline, reward normalisation, no overlong filtering | same |
-| Loss | clip 0.2 / 0.28, on-policy KL approx., IS correction, TIS (5, min 0.2), token-level, KL penalty 0 | same |
-| Optimizer | Adam lr 4e-6 constant, 10 warm-up steps from 4e-7, wd 0, β 0.9/0.999, clip 1.0 | same |
-| MoE / MTP | router frozen, aux-loss-free, fp32 router; MTP head trained (depth 5, ×0.3, detached) | same |
-| Prompts × generations | 512 × 16 = 8,192 per step | 32 × 16 = 512 |
-| Max sequence | 73,728 | 16,384 |
-| Megatron TP / CP / EP / PP | 4 / 4 / 16 / 1, SP | 2 / 1 / 8 / 1, SP |
-| vLLM | TP 4, 0.5 memory, colocated | TP 4, 0.5 memory, colocated |
-| Validation | every 5 steps | every 10 steps and at the end |
-| Checkpoints | every 10 steps, keep all | every 10 steps, keep best 3 (~450 GB each with optimizer state) |
+| | Recipe (32 × 8 GPU) | `lightning35_1n8g` (1 × 8 H200) | `_32k` |
+|---|---|---|---|
+| Algorithm | GRPO, sync, leave-one-out baseline, reward normalisation, no overlong filtering | same | same |
+| Loss | clip 0.2 / 0.28, on-policy KL approx., IS correction, TIS (5, min 0.2), token-level, KL penalty 0 | same | same |
+| Optimizer | Adam lr 4e-6 constant, 10 warm-up steps from 4e-7, wd 0, β 0.9/0.999, clip 1.0 | same | same |
+| MoE / MTP | router frozen, aux-loss-free, fp32 router; MTP head trained (depth 5, ×0.3, detached) | same | same |
+| Prompts × generations | 512 × 16 = 8,192 per step | 32 × 16 = 512 | same |
+| Max sequence | 73,728 | 16,384 | 32,768 |
+| Megatron TP / CP / EP / PP | 4 / 4 / 16 / 1, SP | 2 / 1 / 8 / 1, SP | 2 / 2 / 8 / 1, SP |
+| vLLM | TP 4, 0.5 memory, colocated | TP 4, 0.5 memory, colocated | same |
+| Validation | every 5 steps | every 10 steps and at the end | same |
+| Checkpoints | every 10 steps, keep all | every 10 steps, keep best 3 (368 GB each with optimizer state) | same |
 
 ### Multi-node
 
@@ -242,6 +244,19 @@ grows across nodes; vLLM gets more replicas. Scale `grpo.num_prompts_per_step` w
 (`train_global_batch_size` follows). For long rollouts (the recipe's 73k tokens) switch to
 `lightning35_recipe_32n.yaml`'s parallelism (TP4, CP4, EP16). The node check, shared Megatron conversion and
 node-local compile caches are already multi-node safe.
+
+**Choosing nodes.** `NODELIST` (in `env.sh`, or inline) pins jobs to nodes with Slurm's `--nodelist`; empty
+means any node of the partition:
+
+```bash
+NODELIST=exp-blr-dgxh200-03 DATA_TAG=small bash scripts/04_train.sh            # this node
+NODELIST='exp-blr-dgxh200-[02-03]' NNODES=2 DATA_TAG=small bash scripts/04_train.sh   # these two
+```
+
+`04_train.sh` refuses a list longer than `NNODES` (Slurm would allocate every listed node); a shorter list
+is fine, and Slurm adds the rest. `run_on_node.sh` uses the first listed node for its one-node steps. A node
+that has not run this image before spends ~2 min unpacking it, and its vLLM/Triton compile caches (on
+`/raid`) start cold.
 
 To add judge-based environments later (GenRM, the LLM judges), serve the judge models on extra nodes and
 point the environments at them, as NeMo-RL's `examples/nemo_gym/nemotron-3.5-lightning/lightning35_launch.sh`
@@ -309,7 +324,8 @@ Found while bringing this up on req-709; listed because the symptoms point nowhe
 
 ## Status
 
-Tested 2026-11-29/30 on req-709 (exp-blr-dgxh200-02, 8× H200):
+Tested 2026-11-29/30 on req-709 (exp-blr-dgxh200-02, 8× H200; that allocation has since been replaced
+by req-733, 2 nodes, which `env.sh` now uses):
 
 - Images pulled (`nemo-rl_v0.8.0.sqsh` 77 GB, `nemo-gym_v0.7.0.sqsh` 25 GB; squashfs is uncompressed on
   this cluster) and baked (`nemo-rl_v0.8.0-gymvenvs.sqsh`, +2.5 GB of Gym venvs, 6.5 min).
@@ -357,8 +373,35 @@ Tested 2026-11-29/30 on req-709 (exp-blr-dgxh200-02, 8× H200):
   **At 16k tokens, math and code_gen give no training signal:** 100 % of math and 88–100 % of code_gen
   rollouts hit the length cap mid-reasoning and score 0 (validation 0.05–0.16), while the other nine
   environments finish well inside it (tool-use answers are 0.1–1.6k tokens). The recipe runs 73,728 tokens.
-  On one node either raise `policy.max_total_sequence_length` (32k needs testing for memory: try CP=2) or
-  leave `math_with_judge`/`code_gen` out of the subset.
+  → fixed by the 32k config below.
+- **32k test (job 9051, 2026-11-30): `small` × `lightning35_1n8g_32k` (CP=2), 6 GRPO steps, exit 0 in
+  1 h 11 min**, same seed and data order as job 9046, so steps 1–6 saw the same prompts:
+  ```bash
+  DATA_TAG=small CONFIG_FILE=configs/rl/lightning35_1n8g_32k.yaml RUN_NAME=lightning35-grpo-small-32k \
+  WALLTIME=01:30:00 bash scripts/04_train.sh grpo.max_num_steps=6 grpo.val_at_start=true \
+      grpo.val_at_end=false 'checkpointing.checkpoint_must_save_by="00:01:10:00"'
+  ```
+
+  | steps 1–6, same prompts | 16k, CP1 (9046) | 32k, CP2 (9051) |
+  |---|---:|---:|
+  | validation at step 0 | 0.571 | **0.619** |
+  | train reward (mean) | 0.490 | **0.577** |
+  | rollouts cut off at the cap | 25 % | 14 % |
+  | math: reward / cut off | 0.03 / 80 % | **0.15** / 64 % |
+  | code_gen: reward / cut off | 0.07 / 89 % | **0.28** / 65 % |
+  | calendar: reward / cut off | 0.48 / 38 % | 0.71 / 6 % |
+  | instruction_following: reward / cut off | 0.72 / 21 % | 0.90 / 1 % |
+  | code_gen validation | 0.08 | 0.30 |
+  | step time | ~330 s | ~525 s (generation 309 s, training 135 s) |
+  | peak GPU memory | 125–131 GiB | **109–112 GiB** |
+  | gen. KL error / grad norm | 0.004–0.006 / 0.12–0.20 | 0.004–0.005 / 0.09–0.13 |
+
+  32k with CP=2 uses *less* memory per GPU than 16k with CP=1, and every environment now has
+  rollouts that finish. Math and code still run out at 32k in ~65 % of rollouts (their p90 is at the
+  cap), so they would gain further from 64k+ (CP=4, or the second node). Per-environment rows come
+  from `tools/rollout_stats.py <run dir> --steps 1-6` (reads the rollout dumps — run it on a node).
+  Checkpoint `step_6` (368 GB) is in `rl/runs/lightning35-grpo-small-32k`; resubmitting the command
+  without `grpo.max_num_steps`/`val_*` continues it.
 
 Not run yet: multi-node, `05_gym_check.sh`, `06_export_hf.sh`.
 
@@ -370,7 +413,8 @@ Not run yet: multi-node, `05_gym_check.sh`, `06_export_hf.sh`.
 env.sh                               every path and knob
 configs/
   rl/base/grpo_nanov3.nemo-rl-v0.8.0.yaml   NeMo-RL v0.8.0's Nano3 GRPO+Gym config (vendored)
-  rl/lightning35_1n8g.yaml           the recipe on one 8xH200 node (default)
+  rl/lightning35_1n8g.yaml           the recipe on one 8xH200 node, 16k tokens (default)
+  rl/lightning35_1n8g_32k.yaml       same at 32k tokens with context parallel 2 (recommended on 1 node)
   rl/lightning35_smoke.yaml          3-step smoke test
   rl/lightning35_recipe_32n.yaml     the recipe at 32 nodes
   data/{smoke,small}.json            DATA_TAG subsets of the blend
@@ -392,6 +436,7 @@ scripts/
 tools/
   prepare_rl_data.py                 blend stats; subset build; agent -> Gym config map
   tb_scalars.py                      run metrics (overall, per environment) from TensorBoard logs
+  rollout_stats.py                   per-environment reward / cut-off rate / length from rollout dumps
 ```
 
 ## References

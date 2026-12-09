@@ -6,6 +6,7 @@
 #   DATA_TAG=smoke CONFIG_FILE=configs/rl/lightning35_smoke.yaml bash scripts/04_train.sh
 #   DATA_TAG=small bash scripts/04_train.sh                       # configs/rl/lightning35_1n8g.yaml
 #   DATA_TAG=small NNODES=2 bash scripts/04_train.sh grpo.num_prompts_per_step=64
+#   NODELIST=exp-blr-dgxh200-03 DATA_TAG=small bash scripts/04_train.sh   # pin the node (or set it in env.sh)
 #   RUN_NAME=lr2e-6 bash scripts/04_train.sh policy.megatron_cfg.optimizer.lr=2e-6
 #   POLICY_MODEL_DIR=/sadata/.../my-sft-hf RUN_NAME=from-my-sft bash scripts/04_train.sh
 #
@@ -168,6 +169,16 @@ SBATCH_ARGS=(
   --dependency=singleton
   --output="${RUN_DIR}/slurm/%j.out" --export=ALL
 )
+if [[ -n "${NODELIST}" ]]; then
+  n_listed="$(scontrol show hostnames "${NODELIST}" | wc -l)" \
+    || { echo "[04] ERROR: cannot parse NODELIST='${NODELIST}'" >&2; exit 1; }
+  if (( n_listed > NNODES )); then
+    echo "[04] ERROR: NODELIST names ${n_listed} nodes but NNODES=${NNODES}; Slurm allocates every listed node." >&2
+    echo "     Set NNODES=${n_listed}, or list fewer nodes." >&2
+    exit 1
+  fi
+  SBATCH_ARGS+=(--nodelist="${NODELIST}")
+fi
 
 cat <<INFO
 ==============================================================
@@ -177,7 +188,7 @@ cat <<INFO
  data        : ${RL_DATA_DIR}  (train ${N_TRAIN}, validation ${N_VAL})
  gym envs    : ${GYM_CONFIG_PATHS}
  image       : ${CONTAINER_SQSH}
- nodes       : ${NNODES} x ${GPUS_PER_NODE} GPU  (${SLURM_PARTITION}, ${WALLTIME})
+ nodes       : ${NNODES} x ${GPUS_PER_NODE} GPU  (${SLURM_PARTITION}, ${WALLTIME}${NODELIST:+, on ${NODELIST}})
  wandb       : ${WANDB_ENABLED} ${WANDB_ENABLED:+(${WANDB_ENTITY}/${WANDB_PROJECT})}
  overrides   : ${*:-<none>}
 ==============================================================

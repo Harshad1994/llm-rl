@@ -14,7 +14,7 @@
 #            job the whole node's memory, so CPU steps always ask for some.
 #   TIME     wall time (default 04:00:00)
 #   BATCH=1  submit with sbatch and return; log in $RL_ROOT/logs/slurm/
-#   NODELIST pin a node (e.g. NODELIST=exp-blr-dgxh200-02)
+#   NODELIST pin a node (e.g. NODELIST=exp-blr-dgxh200-02); default from env.sh
 # ---------------------------------------------------------------------------
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -33,7 +33,13 @@ NAME="rl-$(basename "${SCRIPT}" | sed 's/\.[a-z]*$//')"
 args=(-p "${SLURM_PARTITION}" -A "${SLURM_ACCOUNT}" -q "${SLURM_QOS}"
       -N1 -n1 -c "${CPUS}" --mem="${MEM}" --time="${TIME}" --job-name="${NAME}")
 if (( GPUS > 0 )); then args+=(--gres="gpu:${GPUS}"); fi
-if [[ -n "${NODELIST:-}" ]]; then args+=(-w "${NODELIST}"); fi
+if [[ -n "${NODELIST:-}" ]]; then
+  # One-node steps: if NODELIST names several nodes (for multi-node training),
+  # use the first.
+  mapfile -t listed < <(scontrol show hostnames "${NODELIST}")
+  (( ${#listed[@]} > 1 )) && echo "[run_on_node] NODELIST has ${#listed[@]} nodes; this one-node step goes to ${listed[0]}" >&2
+  args+=(-w "${listed[0]}")
+fi
 
 cd "${PROJECT_ROOT}"
 if [[ "${BATCH:-0}" == "1" ]]; then
